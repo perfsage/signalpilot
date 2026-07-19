@@ -30,9 +30,137 @@ jobs:
           name: dist
           path: dist/*
 
+  build-binaries:
+    name: Build binary (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14        # Apple Silicon hosted runner
+            goos: darwin
+            goarch: arm64
+          - os: macos-13        # Intel hosted runner
+            goos: darwin
+            goarch: amd64
+          - os: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+          - os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install project + PyInstaller
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -e ".[build]"
+
+      - name: Build standalone binary
+        run: pyinstaller packaging/signalpilot.spec --noconfirm
+
+      - name: Package archive (Linux/macOS)
+        if: matrix.goos != 'windows'
+        shell: bash
+        run: |
+          mkdir -p out
+          cp LICENSE dist/LICENSE
+          tar -C dist -czf "out/signalpilot_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" signalpilot LICENSE
+
+      - name: Package archive (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item LICENSE dist/LICENSE
+          Compress-Archive -Path dist/signalpilot.exe, dist/LICENSE `
+            -DestinationPath "out/signalpilot_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalpilot_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: out/*
+          if-no-files-found: error
+
+  krew-manifest:
+    name: Generate krew plugin manifest
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: signalpilot_*
+          merge-multiple: false
+
+      - name: Render packaging/krew/signalpilot.yaml
+        run: |
+          python3 scripts/generate_krew_manifest.py \
+            --version "${GITHUB_REF_NAME#v}" \
+            --artifacts-dir artifacts \
+            --output krew-out/signalpilot.yaml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krew-manifest
+          path: krew-out/signalpilot.yaml
+
+  krew-index-pr:
+    name: Submit krew-index update PR
+    needs: krew-manifest
+    runs-on: ubuntu-latest
+    # Only runs once the one-time fork/token setup below has been done —
+    # see packaging/README.md "Submitting to krew-index". Silently skipped
+    # otherwise so this never blocks the release.
+    if: ${{ vars.KREW_INDEX_FORK != '' }}
+    steps:
+      - name: Checkout kubernetes-sigs/krew-index
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes-sigs/krew-index
+          token: ${{ secrets.KREW_INDEX_TOKEN }}
+          path: krew-index
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: krew-manifest
+          path: krew-manifest-dl
+
+      - name: Update plugins/signalpilot.yaml
+        run: cp krew-manifest-dl/signalpilot.yaml krew-index/plugins/signalpilot.yaml
+
+      - name: Open/update PR against krew-index
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.KREW_INDEX_TOKEN }}
+          path: krew-index
+          push-to-fork: ${{ vars.KREW_INDEX_FORK }}
+          branch: signalpilot-${{ github.ref_name }}
+          delete-branch: true
+          commit-message: "signalpilot ${{ github.ref_name }}"
+          title: "signalpilot ${{ github.ref_name }}"
+          body: |
+            Updates the `signalpilot` plugin manifest to `${{ github.ref_name }}`.
+
+            Generated automatically from https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   github-release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, build-binaries, krew-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,11 +173,26 @@ jobs:
           name: dist
           path: dist
 
+      - name: Download binary/krew artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: "signalpilot_*"
+          merge-multiple: true
+
+      - name: Download krew manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: krew-manifest
+          path: artifacts
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/*
+          files: |
+            dist/*
+            artifacts/*
 
   pypi:
     name: Publish to PyPI

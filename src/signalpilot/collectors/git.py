@@ -23,6 +23,8 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
+from pathlib import Path
+
 from git import GitCommandError, Repo
 
 from signalpilot.models import CommitInfo, DeployChange, GitChange
@@ -200,6 +202,16 @@ def enrich_deploy_change(
 
     if not to_sha:
         to_sha = resolve_commit_sha("", pod_annotations, pod_labels) or ""
+
+    if not to_sha and deploy_change.image_diffs:
+        tag = deploy_change.image_diffs[0].to_image.split(":")[-1]
+        if SEMVER_RE.match(tag):
+            try:
+                repo = _open_or_clone(repo_path)
+                to_sha = _resolve_tag_to_sha(repo, tag) or ""
+            except Exception:
+                pass
+
     if not to_sha and SHA_RE.match(deploy_change.to_revision or ""):
         to_sha = deploy_change.to_revision or ""
 
@@ -218,12 +230,38 @@ def enrich_deploy_change(
 
 
 def _open_or_clone(repo_path: str) -> Repo:
-    """Open a local repo or clone a remote URL to a temp dir."""
+    """Open a local repo or clone/fetch a remote URL into a persistent cache."""
+    import hashlib
+
+    from signalpilot.config import get_settings
+
     if repo_path.startswith(("http://", "https://", "git@", "ssh://")):
-        import tempfile
-        tmp = tempfile.mkdtemp(prefix="signalpilot_git_")
-        return Repo.clone_from(repo_path, tmp, depth=50)
+        settings = get_settings()
+        cache_root = Path(settings.data_dir) / "git_cache"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(repo_path.encode()).hexdigest()[:16]
+        dest = cache_root / key
+        if (dest / ".git").exists():
+            repo = Repo(dest)
+            try:
+                repo.remotes.origin.fetch(depth=50)
+            except Exception:
+                pass
+            return repo
+        return Repo.clone_from(repo_path, str(dest), depth=50)
     return Repo(repo_path)
+
+
+def _resolve_tag_to_sha(repo: Repo, tag: str) -> Optional[str]:
+    """Resolve a semver or git tag to a commit SHA."""
+    for candidate in (tag, f"v{tag.lstrip('v')}" if SEMVER_RE.match(tag) else tag):
+        try:
+            sha = repo.git.rev_parse(f"{candidate}^{{commit}}")
+            if sha and SHA_RE.match(sha.strip()):
+                return sha.strip()[:40]
+        except Exception:
+            continue
+    return None
 
 
 def _commit_to_info(commit) -> CommitInfo:

@@ -2,17 +2,21 @@
 
 All settings are overridable via environment variables prefixed with
 ``SIGNALPILOT_`` or via a ``.env`` file in the working directory.
+User-saved settings in ``{data_dir}/config.json`` override env for LLM,
+Prometheus URL, and git repo defaults.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from signalpilot.models import Severity
+from signalpilot.storage.config_store import UserConfig, load_user_config
 
 
 class Settings(BaseSettings):
@@ -43,6 +47,7 @@ class Settings(BaseSettings):
     # Log analysis
     log_tail_lines: int = 5000
     log_max_clusters: int = 200
+    max_total_log_bytes: int = 10 * 1024 * 1024
 
     # Prometheus
     prometheus_url: Optional[str] = None
@@ -59,6 +64,10 @@ class Settings(BaseSettings):
     llm_model: Optional[str] = None
     llm_api_key: Optional[str] = Field(default=None, exclude=True)
     llm_max_tokens: int = 1000
+    llm_timeout_s: float = 30.0
+
+    # Git correlation defaults
+    git_repo: Optional[str] = None
 
     # Slack notifications
     slack_webhook_url: Optional[str] = Field(default=None, exclude=True)
@@ -66,15 +75,46 @@ class Settings(BaseSettings):
     # CI gate
     gate_severity_threshold: Severity = Severity.HIGH
 
-    # Local storage directory for Parquet snapshots
+    # Local storage directory for analyses, timelines, config
     data_dir: str = ".signalpilot"
+
+    # Web server
+    max_concurrent_analyses: int = 2
+    collector_concurrency: int = 4
 
     # Network deep-dive
     deep_network_timeout_s: int = 30
     tcpdump_capture_s: int = 15
 
+    def resolve_git_repo(
+        self,
+        namespace: str,
+        deployment: Optional[str] = None,
+    ) -> Optional[str]:
+        """Git repo from per-deployment map, default, or env."""
+        user = load_user_config(Path(self.data_dir))
+        return user.resolve_git_repo(namespace, deployment) or self.git_repo
+
+
+def _merge_user_config(base: Settings) -> Settings:
+    user: UserConfig = load_user_config(Path(base.data_dir))
+    updates: dict = {}
+    if user.llm_provider:
+        updates["llm_provider"] = user.llm_provider
+    if user.llm_model:
+        updates["llm_model"] = user.llm_model
+    if user.llm_api_key:
+        updates["llm_api_key"] = user.llm_api_key
+    if user.prometheus_url:
+        updates["prometheus_url"] = user.prometheus_url
+    if user.default_git_repo:
+        updates["git_repo"] = user.default_git_repo
+    if updates:
+        return base.model_copy(update=updates)
+    return base
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return a fully resolved Settings instance (reads env + .env file)."""
-    return Settings()
+    """Return a fully resolved Settings instance (reads env + .env + config.json)."""
+    return _merge_user_config(Settings())

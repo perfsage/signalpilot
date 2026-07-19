@@ -106,18 +106,9 @@ def _filter_severity_css(raw: Any) -> str:
 
 def _logo_data_uri() -> str:
     """Return the PerfSage logo as a base64 data URI, or empty string if not found."""
-    workspace = Path(__file__).parent.parent.parent.parent  # …/src → workspace root
-    candidates = [
-        workspace / ".cursor" / "projects" / "Users-aashu-Documents-SignalPilot" / "assets"
-        / "color-circle-icon-layout__1_-0a48524f-7dda-4a9d-99af-9d40f37c5eb9.png",
-        Path.home() / ".cursor" / "projects" / "Users-aashu-Documents-SignalPilot" / "assets"
-        / "color-circle-icon-layout__1_-0a48524f-7dda-4a9d-99af-9d40f37c5eb9.png",
-    ]
-    for p in candidates:
-        if p.exists():
-            data = base64.b64encode(p.read_bytes()).decode()
-            return f"data:image/png;base64,{data}"
-    return ""
+    from signalpilot.brand import logo_data_uri
+
+    return logo_data_uri()
 
 
 def generate_html_report(analysis: Analysis, output_path: Optional[Path] = None) -> str:

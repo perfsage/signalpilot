@@ -38,15 +38,23 @@ class TestHtmlReport:
         html = generate_html_report(make_analysis([make_finding()]))
         assert "OOM Killed" in html
 
-    def test_kubectl_snippet_in_report(self):
+    def test_executive_summary_structured(self):
         html = generate_html_report(make_analysis([make_finding()]))
-        assert "kubectl set resources" in html
+        assert "Executive Summary" in html
+        assert "Recommended first step" in html
+        assert "cmd-block" in html
+        assert "summary-panel" in html
 
     def test_writes_to_file(self, tmp_path):
         path = tmp_path / "report.html"
         generate_html_report(make_analysis(), output_path=path)
         assert path.exists()
         assert "SignalPilot" in path.read_text()
+
+    def test_has_dashboard_back_link(self):
+        html = generate_html_report(make_analysis())
+        assert 'href="/"' in html
+        assert "Dashboard" in html
 
 
 class TestPrometheusCollector:

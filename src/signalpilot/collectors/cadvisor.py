@@ -82,6 +82,7 @@ class CAdvisorCollector(BaseCollector):
         namespace: str,
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
+        **kwargs,
     ) -> list[Signal]:
         """
         Collect CPU throttling and memory working-set signals for pods in namespace.

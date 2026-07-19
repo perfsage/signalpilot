@@ -10,6 +10,7 @@ from kubernetes.client.exceptions import ApiException
 
 from signalpilot.collectors.base import BaseCollector
 from signalpilot.collectors.kube_api import _load_kube_config
+from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
 from signalpilot.models import (
     Severity,
     Signal,
@@ -22,13 +23,24 @@ from signalpilot.models import (
 def _parse_cpu(cpu_str: str) -> float:
     """Parse Kubernetes CPU string to millicores (float).
 
-    Examples: "150m" -> 150.0, "1" -> 1000.0, "0.5" -> 500.0
+    Examples: "150m" -> 150.0, "1" -> 1000.0, "0.5" -> 500.0, "1k" -> 1_000_000.0
     """
     cpu_str = cpu_str.strip()
     if cpu_str.endswith("m"):
         return float(cpu_str[:-1])
     if cpu_str.endswith("n"):
         return float(cpu_str[:-1]) / 1_000_000
+    # K8s decimal SI suffixes on core counts (e.g. limits cpu 1000 canonicalized as "1k")
+    for suffix, mult in (
+        ("k", 1_000),
+        ("M", 1_000_000),
+        ("G", 1_000_000_000),
+        ("T", 1_000_000_000_000),
+        ("P", 1_000_000_000_000_000),
+        ("E", 1_000_000_000_000_000_000),
+    ):
+        if cpu_str.endswith(suffix):
+            return float(cpu_str[: -len(suffix)]) * mult * 1000
     return float(cpu_str) * 1000
 
 
@@ -105,8 +117,12 @@ class MetricsServerCollector(BaseCollector):
         namespace: str,
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
+        pod_selector: Optional[PodSelector] = None,
     ) -> list[Signal]:
         custom_api, core_api = self._get_apis()
+        selector = pod_selector or resolve_pod_selector(
+            namespace, deployment, settings=self._settings
+        )
         now = datetime.now(timezone.utc)
 
         # Fetch metrics
@@ -120,7 +136,10 @@ class MetricsServerCollector(BaseCollector):
         # Build limit lookup from pod specs: {(pod_name, container_name): (cpu_limit_mc, mem_limit_bytes)}
         limits: dict[tuple[str, str], tuple[Optional[float], Optional[float]]] = {}
         try:
-            pod_list = core_api.list_namespaced_pod(namespace=namespace)
+            pod_list = core_api.list_namespaced_pod(
+                namespace=namespace,
+                label_selector=selector.label_selector,
+            )
             for pod in pod_list.items:
                 pod_name = pod.metadata.name
                 containers = (
@@ -157,8 +176,10 @@ class MetricsServerCollector(BaseCollector):
         for pod_metrics in metrics_resp.get("items", []):
             pod_name = pod_metrics["metadata"]["name"]
 
-            # Skip if scoped to a specific deployment (label-based heuristic)
-            if deployment and not pod_name.startswith(deployment):
+            if selector.pod_names:
+                if pod_name not in selector.pod_names:
+                    continue
+            elif deployment and not pod_name.startswith(deployment):
                 continue
 
             for container in pod_metrics.get("containers", []):

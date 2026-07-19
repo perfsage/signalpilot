@@ -40,8 +40,15 @@ class TestE2EScenarios:
             pytest.skip("Cannot load kubeconfig")
 
     def _analyze(self, deployment: str):
+        from signalpilot.analysis.options import AnalysisOptions
         from signalpilot.cli import _run_analysis
-        return _run_analysis("signalpilot-test", deployment, None, False, None, True)
+
+        options = AnalysisOptions(
+            namespace="signalpilot-test",
+            deployment=deployment,
+            persist=False,
+        )
+        return _run_analysis(options, quiet=True)
 
     def test_imagepull_scenario(self):
         """sp-test-imagepull should produce image_pull_error finding."""

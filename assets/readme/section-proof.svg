@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="140" viewBox="0 0 1200 140" role="img" aria-labelledby="title desc">
+  <title id="title">See a real RCA report</title>
+  <desc id="desc">Section banner inviting readers to open the sample SignalPilot HTML report with ranked findings and kubectl fixes.</desc>
+
+  <defs>
+    <linearGradient id="spBg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0D1F3C"/>
+      <stop offset="100%" stop-color="#1A3A5C"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="140" rx="20" fill="url(#spBg)"/>
+
+  <path d="M860 92 L900 88 L940 70 L980 42 L1020 48 L1060 40 L1100 46 L1140 44" fill="none" stroke="#FC8181" stroke-width="2.5" stroke-linecap="round" opacity="0.85"/>
+  <line x1="940" y1="28" x2="940" y2="100" stroke="#38BDF8" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.7"/>
+
+  <text x="48" y="52" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="2">PROOF</text>
+  <text x="48" y="90" fill="#F4F1ED" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="28" font-weight="700">Open a real report. Steal the fix.</text>
+</svg>

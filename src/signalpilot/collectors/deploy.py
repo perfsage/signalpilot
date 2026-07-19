@@ -197,6 +197,17 @@ def get_deploy_change(
     prev_replicas = getattr(prev_rs.spec, "replicas", None) or 0
     curr_replicas = getattr(curr_rs.spec, "replicas", None) or 0
 
+    pod_meta = getattr(curr_rs.spec.template, "metadata", None)
+    pod_annotations: dict[str, str] = {}
+    pod_labels: dict[str, str] = {}
+    if pod_meta:
+        raw_ann = getattr(pod_meta, "annotations", None) or {}
+        raw_lbl = getattr(pod_meta, "labels", None) or {}
+        if isinstance(raw_ann, dict):
+            pod_annotations = {str(k): str(v) for k, v in raw_ann.items()}
+        if isinstance(raw_lbl, dict):
+            pod_labels = {str(k): str(v) for k, v in raw_lbl.items()}
+
     return DeployChange(
         deployment=deployment,
         namespace=namespace,
@@ -208,4 +219,12 @@ def get_deploy_change(
         resource_diffs=_diff_resources(prev_containers, curr_containers),
         config_ref_changes=_diff_config_refs(prev_containers, curr_containers),
         replica_diff=(prev_replicas, curr_replicas),
+        pod_annotations=pod_annotations,
+        pod_labels=pod_labels,
     )
+
+
+def get_current_revision(namespace: str, deployment: str, settings=None) -> Optional[str]:
+    """Return the latest ReplicaSet revision annotation for *deployment*, or None."""
+    change = get_deploy_change(namespace, deployment, settings)
+    return change.to_revision if change else None

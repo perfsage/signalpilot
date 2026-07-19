@@ -51,6 +51,11 @@ class TestParseCpu:
     def test_nanocores(self):
         assert _parse_cpu("500000000n") == pytest.approx(500.0)
 
+    def test_decimal_k_suffix(self):
+        """K8s canonical form: limits cpu 1000 is stored/returned as 1k."""
+        assert _parse_cpu("1k") == pytest.approx(1_000_000.0)
+        assert _parse_cpu("1000") == pytest.approx(1_000_000.0)
+
 
 class TestParseMemory:
     def test_mebibytes(self):

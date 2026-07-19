@@ -10,6 +10,7 @@ from kubernetes import config as kube_config
 from kubernetes.config.config_exception import ConfigException
 
 from signalpilot.collectors.base import BaseCollector
+from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
 from signalpilot.models import (
     Severity,
     Signal,
@@ -73,11 +74,14 @@ class KubeApiCollector(BaseCollector):
         namespace: str,
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
+        pod_selector: Optional[PodSelector] = None,
     ) -> list[Signal]:
         api = self._get_api()
-        label_selector = f"app={deployment}" if deployment else None
+        selector = pod_selector or resolve_pod_selector(
+            namespace, deployment, settings=self._settings
+        )
         pod_list = api.list_namespaced_pod(
-            namespace=namespace, label_selector=label_selector
+            namespace=namespace, label_selector=selector.label_selector
         )
 
         signals: list[Signal] = []

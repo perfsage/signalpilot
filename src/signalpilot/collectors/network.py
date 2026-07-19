@@ -45,6 +45,7 @@ class NetworkCollector(BaseCollector):
         namespace: str,
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
+        **kwargs,
     ) -> list[Signal]:
         """Collect endpoint readiness signals for the namespace."""
         signals: list[Signal] = []

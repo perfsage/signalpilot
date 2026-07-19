@@ -1,0 +1,58 @@
+apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: signalpilot
+spec:
+  version: "v${VERSION}"
+  homepage: https://github.com/perfsage/signalpilot
+  shortDescription: "Kubernetes RCA copilot — why did errors/perf regress after my deploy?"
+  description: |
+    SignalPilot answers "why are errors and performance degradation happening
+    after my last deployment?" by correlating evidence across every signal
+    source (K8s API/events, metrics-server, logs, cAdvisor, Prometheus, git
+    history) into ranked findings with concrete kubectl fixes.
+
+    Usage:
+      kubectl signalpilot analyze <namespace> [--deployment <name>]
+      kubectl signalpilot gate <namespace> --junit-xml results.xml
+      kubectl signalpilot serve
+    See: kubectl signalpilot --help
+  caveats: |
+    Apply read-only RBAC once before first use:
+      kubectl apply -f https://raw.githubusercontent.com/perfsage/signalpilot/main/deploy/signalpilot-rbac.yaml
+  platforms:
+  - selector:
+      matchLabels:
+        os: darwin
+        arch: arm64
+    uri: https://github.com/perfsage/signalpilot/releases/download/v${VERSION}/signalpilot_darwin_arm64.tar.gz
+    sha256: "${DARWIN_ARM64_SHA256}"
+    bin: signalpilot
+  - selector:
+      matchLabels:
+        os: darwin
+        arch: amd64
+    uri: https://github.com/perfsage/signalpilot/releases/download/v${VERSION}/signalpilot_darwin_amd64.tar.gz
+    sha256: "${DARWIN_AMD64_SHA256}"
+    bin: signalpilot
+  - selector:
+      matchLabels:
+        os: linux
+        arch: amd64
+    uri: https://github.com/perfsage/signalpilot/releases/download/v${VERSION}/signalpilot_linux_amd64.tar.gz
+    sha256: "${LINUX_AMD64_SHA256}"
+    bin: signalpilot
+  - selector:
+      matchLabels:
+        os: linux
+        arch: arm64
+    uri: https://github.com/perfsage/signalpilot/releases/download/v${VERSION}/signalpilot_linux_arm64.tar.gz
+    sha256: "${LINUX_ARM64_SHA256}"
+    bin: signalpilot
+  - selector:
+      matchLabels:
+        os: windows
+        arch: amd64
+    uri: https://github.com/perfsage/signalpilot/releases/download/v${VERSION}/signalpilot_windows_amd64.zip
+    sha256: "${WINDOWS_AMD64_SHA256}"
+    bin: signalpilot.exe

@@ -42,6 +42,10 @@ htmlcov/
 *.parquet
 *.pcap
 
+# PyInstaller / krew release packaging
+out/
+packaging/krew/signalpilot.yaml
+
 # Secrets
 .env
 .env.*

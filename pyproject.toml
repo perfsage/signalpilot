@@ -51,12 +51,16 @@ dev = [
     "ruff>=0.4.0",
     "mypy>=1.10.0",
 ]
+build = ["pyinstaller>=6.10.0"]
 
 [project.scripts]
 signalpilot = "signalpilot.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/signalpilot"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/signalpilot/report/assets/perfsage-logo.png" = "signalpilot/report/assets/perfsage-logo.png"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

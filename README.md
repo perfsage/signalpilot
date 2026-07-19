@@ -1,139 +1,186 @@
-# PerfSage SignalPilot
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="100%" alt="PerfSage SignalPilot — Kubernetes RCA that answers why errors spiked after your last deploy">
+</p>
 
-> **Deploy went fine. Errors didn't.**  
-> Open-source Kubernetes RCA that answers *"why did errors spike after my last deploy?"* in under five minutes — by correlating deploy diffs, events, metrics, logs, and git into ranked findings with copy-paste `kubectl` fixes.
+<p align="center">
+  <a href="https://pypi.org/project/perfsage-signalpilot/"><img src="https://img.shields.io/pypi/v/perfsage-signalpilot.svg" alt="PyPI"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.12+-0D1F3C.svg" alt="Python 3.12+"></a>
+  <a href="https://kubernetes.io/"><img src="https://img.shields.io/badge/k8s-1.22+-38BDF8.svg" alt="Kubernetes 1.22+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F4F1ED.svg?labelColor=0D1F3C" alt="MIT License"></a>
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/perfsage-signalpilot.svg)](https://pypi.org/project/perfsage-signalpilot/)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
-[![K8s 1.22+](https://img.shields.io/badge/k8s-1.22+-blue.svg)](https://kubernetes.io/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<p align="center">
+  <b>Stop tab-switching. Start fixing.</b><br>
+  Open-source Kubernetes RCA that correlates deploy diffs, events, metrics, logs, and git — then hands you ranked findings with copy-paste <code>kubectl</code> fixes.
+</p>
 
-**Landing page:** [perfsage.com/signalpilot](https://perfsage.com/signalpilot/) · **Sample report:** [examples/sample-report.html](examples/sample-report.html)
+<p align="center">
+  <a href="#install-in-60-seconds"><strong>Install in 60 seconds →</strong></a>
+  &nbsp;·&nbsp;
+  <a href="examples/sample-report.html"><strong>Sample report</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://perfsage.com/signalpilot/"><strong>Landing page</strong></a>
+</p>
 
 ---
 
-## Quick start
+## The 2 AM problem
+
+Your deploy is green. Slack is not.
+
+Grafana shows a spike. `kubectl describe` shows symptoms. Logs show noise. The war room burns an hour correlating what changed — image tag? memory limit? a bad commit? — while customers wait.
+
+**SignalPilot was built for that moment.**
+
+One command. One HTML report. Ranked root causes with evidence from every signal source that matters — and the exact `kubectl` to run next.
+
+---
+
+<p align="center">
+  <img src="./assets/readme/section-proof.svg" width="100%" alt="Proof — open a real SignalPilot RCA report">
+</p>
+
+**[Open the sample RCA report →](examples/sample-report.html)**  
+See a real CRITICAL finding (`ImagePullBackOff`), confidence score, multi-source evidence, and copy-paste rollback commands.
+
+---
+
+## Why teams switch
+
+| | `kubectl` + dashboards | SignalPilot |
+|---|---|---|
+| **Deploy context** | You dig for the diff | Diff fused into every finding |
+| **Evidence** | Manual tab-switching | Events + metrics + logs + git in one report |
+| **Output** | Raw YAML and charts | Ranked findings + copy-paste fixes |
+| **Time to RCA** | Hours in a typical war room | Under 5 minutes for typical regressions |
+| **Agents in the cluster** | Often required by APM tools | Read-only RBAC only — no app pod agents |
+| **Price** | Free tools, paid platforms | **MIT open source** |
+
+Not another dashboard. **Analysis you can act on.**  
+Core RCA is deterministic rules. Optional LLM polish only if you want it.
+
+---
+
+<p align="center">
+  <img src="./assets/readme/workflow.svg" width="100%" alt="SignalPilot loop: Observe, Correlate, Recommend, Verify">
+</p>
+
+1. **Observe** — parallel collectors across K8s API, metrics-server, logs, cAdvisor, Prometheus, network, and optional git  
+2. **Correlate** — rules fuse proof (e.g. OOMKilled + memory at 94% of limit + commit touching heap code → undersized memory)  
+3. **Recommend** — ranked, copy-paste `kubectl` fixes  
+4. **Verify** — baseline before the fix, compare after the next deploy: Fixed / Regressed / Unchanged  
+
+---
+
+## Install in 60 seconds
 
 ```bash
 pip install perfsage-signalpilot
+kubectl apply -f deploy/signalpilot-rbac.yaml
+signalpilot analyze my-namespace --deployment my-app --output report.html
 ```
 
-If PyPI is not yet available in your region, install from the [v1.0.0 release](https://github.com/perfsage/signalpilot/releases/tag/v1.0.0):
+Open `report.html`. That is your first RCA.
+
+<details>
+<summary><strong>PyPI wheel unavailable?</strong> Install from the v1.0.0 GitHub release</summary>
 
 ```bash
 pip install https://github.com/perfsage/signalpilot/releases/download/v1.0.0/perfsage_signalpilot-1.0.0-py3-none-any.whl
 ```
 
-Then:
+</details>
+
+<details>
+<summary><strong>Prefer a kubectl plugin?</strong> krew + standalone binaries</summary>
 
 ```bash
-kubectl apply -f deploy/signalpilot-rbac.yaml
-
-signalpilot analyze my-namespace --deployment my-app --output report.html
+kubectl krew install --manifest=packaging/krew/signalpilot.yaml --archive=<downloaded-archive>
+# once published to the krew-index:
+kubectl krew install signalpilot
+kubectl signalpilot analyze <namespace>
 ```
 
-**CI gate** (exit 1 on HIGH+ findings):
+Standalone `kubectl-signalpilot` binaries (no Python required) ship for macOS / Linux / Windows on every tagged release — see [`packaging/README.md`](packaging/README.md).
 
-```bash
-signalpilot gate my-namespace --deployment my-app --junit-xml results.xml
-```
+</details>
 
-From source:
+<details>
+<summary><strong>Install from source</strong></summary>
 
 ```bash
 git clone https://github.com/perfsage/signalpilot
 cd signalpilot && pip install -e .
 ```
 
----
+</details>
 
-## Why SignalPilot?
+### Ship it in CI
 
-| | kubectl | Grafana / APM | SignalPilot |
-|---|---------|---------------|-------------|
-| **Deploy context** | One object at a time | Metrics without diff | Deploy diff fused into every finding |
-| **Cross-source evidence** | Manual tab-switching | Separate dashboards | Events + metrics + logs + git in one report |
-| **Actionable output** | Raw YAML/events | Charts | Ranked findings + copy-paste `kubectl` fixes |
-| **Post-deploy RCA time** | Hours (typical war room) | Still manual correlation | Under 5 minutes for typical regressions |
-| **Cluster agents** | N/A | Often required | Read-only RBAC only — no app pod agents |
-| **Cost** | Free | Enterprise tiers | MIT open source |
+Fail the pipeline when HIGH+ findings appear:
 
-Not another dashboard. **Analysis you can act on.** Core RCA uses deterministic rules — optional LLM polish only if you want it.
+```bash
+signalpilot gate my-namespace --deployment my-app --junit-xml results.xml
+```
 
----
+### More commands you’ll actually use
 
-## How it works
+```bash
+# Git correlation — pin the suspect commit
+signalpilot analyze my-namespace --deployment my-app --git-repo https://github.com/org/app
 
-SignalPilot runs `observe → correlate → explain → recommend → verify → learn`:
+# Local web dashboard
+signalpilot serve
 
-1. **Observe** — parallel collectors across K8s API, metrics-server, logs, cAdvisor, Prometheus, network, and optional git
-2. **Correlate** — deterministic rules fuse cross-source evidence (e.g. OOMKilled + memory at 94% of limit + git commit touching heap code → undersized memory limit)
-3. **Explain** — plain-English narrative per finding; optional LLM polish
-4. **Recommend** — ranked, copy-paste `kubectl` fixes
-5. **Verify** — baseline before fix, compare after next deploy: Fixed / Regressed / Unchanged
-6. **Learn** — revision-keyed history in `.signalpilot/`
+# Auto-analyze on every deploy
+signalpilot watch my-namespace --output-dir ./reports/
+```
 
 ---
 
-## Signal sources
+## What it catches
+
+| Rule | When it fires | Typical fix |
+|------|---------------|-------------|
+| `oom_killed` | OOMKilled + mem near limit | Raise memory limit |
+| `cpu_throttled` | CFS throttle > 30% ± latency | Raise CPU limit/request |
+| `crash_loop` | CrashLoopBackOff + logs + config diff | Fix env / rollback |
+| `image_pull_error` | ImagePullBackOff / ErrImagePull | Fix tag / rollback |
+| `probe_failure` | Readiness / liveness failing | Fix path, port, timing |
+| `pending_unschedulable` | Pending + FailedScheduling | Reduce requests / add capacity |
+| `code_regression` | New log fingerprints ± git suspect | Rollback / investigate commit |
+| `network_latency` | TCP retransmits + DNS failures | Network policy / CoreDNS |
+
+<details>
+<summary><strong>Signal sources (tiered)</strong></summary>
 
 | Tier | Source | Always-on? |
 |------|--------|-----------|
-| 0 | Deploy diff (image/env/resources/probes/configmap) | Yes |
-| 0 | Git repo correlation (commit SHA → suspect commits) | Optional (`--git-repo`) |
-| 1 | K8s API: restarts, OOMKilled, CrashLoopBackOff, probes | Yes |
-| 1 | K8s Events: FailedScheduling, BackOff, Unhealthy | Yes |
-| 1 | metrics-server: CPU/memory saturation vs limits | Yes |
-| 1 | Container logs: drain3 clustering, new-error detection | Yes |
-| 2 | kubelet/cAdvisor: CPU throttling, memory working-set | Yes |
-| 2 | Network: endpoint readiness, DNS failures | Yes |
-| 4 | Prometheus: p95/p99, error rate, CFS throttle | Auto-detect |
-| 4 | Loki, OTel/Jaeger traces | Auto-detect |
+| 0 | Deploy diff (image / env / resources / probes) | Yes |
+| 0 | Git repo correlation | Optional (`--git-repo`) |
+| 1 | K8s API: restarts, OOMKilled, CrashLoop, probes | Yes |
+| 1 | K8s Events | Yes |
+| 1 | metrics-server CPU / memory vs limits | Yes |
+| 1 | Container logs (drain3 clustering, new errors) | Yes |
+| 2 | cAdvisor: throttling, working-set | Yes |
+| 2 | Network: endpoints, DNS | Yes |
+| 4 | Prometheus p95/p99, error rate | Auto-detect |
+| 4 | Loki, OTel / Jaeger | Auto-detect |
 
----
-
-## RCA rules
-
-| Rule | Trigger signals | Typical fix |
-|------|----------------|-------------|
-| `oom_killed` | OOMKilled + mem working-set near limit | Raise memory limit |
-| `cpu_throttled` | CFS throttle ratio > 30% ± latency regression | Raise CPU limit/request |
-| `crash_loop` | CrashLoopBackOff + log patterns + config diff | Check env vars, rollback |
-| `image_pull_error` | ImagePullBackOff / ErrImagePull | Fix image tag, rollback |
-| `probe_failure` | Readiness/liveness probe failing | Fix probe path/port/timing |
-| `pending_unschedulable` | Pending pod + FailedScheduling events | Reduce requests, add capacity |
-| `code_regression` | New log fingerprints after deploy ± git suspect | Rollback, investigate commit |
-| `network_latency` | TCP retransmits + DNS failures | Investigate network policy, CoreDNS |
-
----
-
-## More commands
-
-```bash
-# Git correlation
-signalpilot analyze my-namespace --deployment my-app --git-repo https://github.com/org/app
-
-# Web dashboard
-signalpilot serve
-
-# Watch for deploys (auto-analyze)
-signalpilot watch my-namespace --output-dir ./reports/
-```
+</details>
 
 ---
 
 ## Prerequisites
 
 - Python 3.12+
-- `kubectl` configured with cluster access
-- RBAC: `kubectl apply -f deploy/signalpilot-rbac.yaml`
+- `kubectl` with cluster access
+- Read-only RBAC: `kubectl apply -f deploy/signalpilot-rbac.yaml`
 - Optional: Prometheus (auto-detected at common cluster URLs)
-
----
 
 ## Configuration
 
-All settings via env vars (`SIGNALPILOT_*`) or `.env` file:
+Env vars (`SIGNALPILOT_*`) or a `.env` file:
 
 ```bash
 SIGNALPILOT_PROMETHEUS_URL=http://prometheus:9090
@@ -147,11 +194,11 @@ SIGNALPILOT_DATA_DIR=.signalpilot
 
 ---
 
-## PerfSage product ladder
+## Part of the PerfSage ladder
 
-1. **[PerfSage Reveal](https://perfsage.com/reveal/)** — JMeter JTL analysis in the lab
-2. **[SLO Reporter](https://perfsage.com/slo-plugin/)** — CI gates on load tests
-3. **SignalPilot** — post-deploy RCA in production (this repo)
+1. **[PerfSage Reveal](https://perfsage.com/reveal/)** — JMeter JTL analysis in the lab  
+2. **[SLO Reporter](https://perfsage.com/slo-plugin/)** — CI gates on load tests  
+3. **SignalPilot** — post-deploy RCA in production ← you are here  
 
 ---
 
@@ -162,8 +209,19 @@ bash install.sh --dev
 source .venv/bin/activate
 pytest tests/unit/
 pytest tests/e2e/                # requires kubectl + sample apps
-bash scripts/reset_scenarios.sh   # deploy 16 test scenarios
+bash scripts/reset_scenarios.sh  # deploy 16 test scenarios
 ```
+
+---
+
+## Ready when the next deploy misbehaves
+
+```bash
+pip install perfsage-signalpilot
+signalpilot analyze my-namespace --deployment my-app --output report.html
+```
+
+**[Sample report](examples/sample-report.html)** · **[perfsage.com/signalpilot](https://perfsage.com/signalpilot/)** · **[Issues](https://github.com/perfsage/signalpilot/issues)**
 
 ---
 

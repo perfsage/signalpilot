@@ -22,12 +22,12 @@ run_test() {
   else
     # Also check via Python directly
     check=$($PYTHON -c "
+from signalpilot.analysis.options import AnalysisOptions
 from signalpilot.cli import _run_analysis
-from signalpilot.config import get_settings
 from kubernetes import config as kc
 try:
     kc.load_kube_config()
-    a = _run_analysis('$NAMESPACE', '$deployment', None, False, None, True)
+    a = _run_analysis(AnalysisOptions(namespace='$NAMESPACE', deployment='$deployment', persist=False), quiet=True)
     rules = [f.rule_id for f in a.findings]
     print(','.join(rules))
 except Exception as e:

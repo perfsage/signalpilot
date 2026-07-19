@@ -10,6 +10,7 @@ from kubernetes import client
 
 from signalpilot.collectors.base import BaseCollector
 from signalpilot.collectors.kube_api import _load_kube_config
+from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
 from signalpilot.models import (
     Severity,
     Signal,
@@ -146,82 +147,216 @@ class LogsCollector(BaseCollector):
         except Exception:
             return False
 
-    def collect(
+    def _list_pods(
         self,
         namespace: str,
-        deployment: Optional[str] = None,
-        since_ts: Optional[float] = None,
-    ) -> list[Signal]:
+        deployment: Optional[str],
+        pod_selector: Optional[PodSelector],
+    ):
         api = self._get_api()
-        label_selector = f"app={deployment}" if deployment else None
-        pod_list = api.list_namespaced_pod(
-            namespace=namespace, label_selector=label_selector
+        selector = pod_selector or resolve_pod_selector(
+            namespace, deployment, settings=self._settings
+        )
+        return api.list_namespaced_pod(
+            namespace=namespace,
+            label_selector=selector.label_selector,
         )
 
-        signals: list[Signal] = []
-        now = datetime.now(timezone.utc)
+    def _fetch_pod_logs(
+        self,
+        namespace: str,
+        deployment: Optional[str],
+        pod_selector: Optional[PodSelector],
+        *,
+        include_previous: bool = True,
+    ) -> list[tuple[str, str, str, str]]:
+        """Fetch logs once per pod/container. Returns (pod, container, current, previous)."""
+        api = self._get_api()
+        try:
+            pod_list = self._list_pods(namespace, deployment, pod_selector)
+        except Exception:
+            return []
 
+        entries: list[tuple[str, str, str, str]] = []
         for pod in pod_list.items:
             pod_name = pod.metadata.name
             containers = (
                 pod.spec.containers if (pod.spec and pod.spec.containers) else []
             )
-
             for container in containers:
-                container_name = container.name
+                current_log = ""
+                previous_log = ""
                 try:
-                    raw_log = _read_pod_log_safe(
-                        api, self._insecure_api,
-                        pod_name, namespace, container_name, self._tail_lines,
+                    log = _read_pod_log_safe(
+                        api,
+                        self._insecure_api,
+                        pod_name,
+                        namespace,
+                        container.name,
+                        self._tail_lines,
                     )
+                    if log:
+                        current_log = redact_secrets(log)
                 except Exception:
-                    continue
+                    pass
+                if include_previous:
+                    try:
+                        prev_log = _read_pod_log_safe(
+                            api,
+                            self._insecure_api,
+                            pod_name,
+                            namespace,
+                            container.name,
+                            self._tail_lines,
+                            previous=True,
+                        )
+                        if prev_log:
+                            previous_log = redact_secrets(prev_log)
+                    except Exception:
+                        pass
+                if current_log or previous_log:
+                    entries.append((pod_name, container.name, current_log, previous_log))
+        return entries
 
-                if not raw_log:
-                    continue
+    def _signal_for_log(
+        self,
+        pod_name: str,
+        namespace: str,
+        container_name: str,
+        redacted: str,
+        now: datetime,
+    ) -> Signal:
+        lines = redacted.splitlines()
+        error_count = sum(1 for ln in lines if _ERROR_RE.search(ln))
+        severity = (
+            Severity.HIGH
+            if error_count > 50
+            else Severity.MEDIUM
+            if error_count > 10
+            else Severity.INFO
+            if error_count > 0
+            else Severity.INFO
+        )
+        snippet = redacted[:500] if len(redacted) > 500 else redacted
+        target = Target(
+            kind="Pod",
+            namespace=namespace,
+            name=pod_name,
+            container=container_name,
+        )
+        return Signal(
+            ts=now,
+            source=SignalSource.LOGS,
+            kind=SignalKind.LOG_ERROR_RATE,
+            severity=severity,
+            target=target,
+            value=float(error_count),
+            message=snippet,
+        )
 
-                redacted = redact_secrets(raw_log)
-                lines = redacted.splitlines()
-                error_count = sum(1 for ln in lines if _ERROR_RE.search(ln))
+    def collect(
+        self,
+        namespace: str,
+        deployment: Optional[str] = None,
+        since_ts: Optional[float] = None,
+        pod_selector: Optional[PodSelector] = None,
+    ) -> list[Signal]:
+        now = datetime.now(timezone.utc)
+        signals: list[Signal] = []
+        for pod_name, container_name, current_log, _previous in self._fetch_pod_logs(
+            namespace, deployment, pod_selector, include_previous=False
+        ):
+            if not current_log:
+                continue
+            signals.append(
+                self._signal_for_log(pod_name, namespace, container_name, current_log, now)
+            )
+        return signals
 
-                severity = (
-                    Severity.HIGH
-                    if error_count > 50
-                    else Severity.MEDIUM
-                    if error_count > 10
-                    else Severity.INFO
-                    if error_count > 0
-                    else Severity.INFO
-                )
+    def collect_combined(
+        self,
+        namespace: str,
+        deployment: Optional[str] = None,
+        pod_selector: Optional[PodSelector] = None,
+    ) -> tuple[dict[str, str], list[Signal]]:
+        """Single log fetch for pipeline: raw text + per-pod signals."""
+        now = datetime.now(timezone.utc)
+        current_parts: list[str] = []
+        previous_parts: list[str] = []
+        signals: list[Signal] = []
+        max_bytes = (
+            self._settings.max_total_log_bytes
+            if self._settings
+            else 10 * 1024 * 1024
+        )
+        total_bytes = 0
 
-                # Include a short snippet (first 500 chars) as the message
-                snippet = redacted[:500] if len(redacted) > 500 else redacted
+        def _append(parts: list[str], chunk: str) -> None:
+            nonlocal total_bytes
+            if total_bytes >= max_bytes:
+                return
+            allowed = max_bytes - total_bytes
+            encoded = chunk.encode("utf-8", errors="replace")
+            if len(encoded) > allowed:
+                chunk = encoded[:allowed].decode("utf-8", errors="replace")
+            parts.append(chunk)
+            total_bytes += len(chunk.encode("utf-8", errors="replace"))
 
-                target = Target(
-                    kind="Pod",
-                    namespace=namespace,
-                    name=pod_name,
-                    container=container_name,
-                )
-
+        for pod_name, container_name, current_log, previous_log in self._fetch_pod_logs(
+            namespace, deployment, pod_selector
+        ):
+            if current_log:
+                _append(current_parts, current_log)
                 signals.append(
-                    Signal(
-                        ts=now,
-                        source=SignalSource.LOGS,
-                        kind=SignalKind.LOG_ERROR_RATE,
-                        severity=severity,
-                        target=target,
-                        value=float(error_count),
-                        message=snippet,
+                    self._signal_for_log(
+                        pod_name, namespace, container_name, current_log, now
                     )
                 )
+            if previous_log:
+                _append(previous_parts, previous_log)
 
+        return {
+            "current": "\n".join(current_parts),
+            "previous": "\n".join(previous_parts),
+        }, signals
+
+    def signals_from_raw(self, raw: dict[str, str], namespace: str) -> list[Signal]:
+        """Build log error-rate signals from already-fetched raw log text."""
+        now = datetime.now(timezone.utc)
+        signals: list[Signal] = []
+        for key, text in (("current", raw.get("current", "")), ("previous", raw.get("previous", ""))):
+            if not text:
+                continue
+            error_count = sum(1 for ln in text.splitlines() if _ERROR_RE.search(ln))
+            if error_count == 0:
+                continue
+            severity = (
+                Severity.HIGH
+                if error_count > 50
+                else Severity.MEDIUM
+                if error_count > 10
+                else Severity.INFO
+            )
+            snippet = text[:500] if len(text) > 500 else text
+            target = Target(kind="Pod", namespace=namespace, name=f"logs-{key}")
+            signals.append(
+                Signal(
+                    ts=now,
+                    source=SignalSource.LOGS,
+                    kind=SignalKind.LOG_ERROR_RATE,
+                    severity=severity,
+                    target=target,
+                    value=float(error_count),
+                    message=snippet,
+                )
+            )
         return signals
 
     def collect_raw(
         self,
         namespace: str,
         deployment: Optional[str] = None,
+        pod_selector: Optional[PodSelector] = None,
     ) -> dict[str, str]:
         """
         Return raw (redacted) log text combined from all matching pods.
@@ -236,47 +371,5 @@ class LogsCollector(BaseCollector):
             }
         Silently skips any pod/container that raises an exception.
         """
-        api = self._get_api()
-        label_selector = f"app={deployment}" if deployment else None
-        try:
-            pod_list = api.list_namespaced_pod(
-                namespace=namespace, label_selector=label_selector
-            )
-        except Exception:
-            return {"current": "", "previous": ""}
-
-        current_parts: list[str] = []
-        previous_parts: list[str] = []
-
-        for pod in pod_list.items:
-            pod_name = pod.metadata.name
-            containers = (
-                pod.spec.containers if (pod.spec and pod.spec.containers) else []
-            )
-            for container in containers:
-                # Current logs
-                try:
-                    log = _read_pod_log_safe(
-                        api, self._insecure_api,
-                        pod_name, namespace, container.name, self._tail_lines,
-                    )
-                    if log:
-                        current_parts.append(redact_secrets(log))
-                except Exception:
-                    pass
-                # Previous terminated container logs (critical for crashloop RCA)
-                try:
-                    prev_log = _read_pod_log_safe(
-                        api, self._insecure_api,
-                        pod_name, namespace, container.name, self._tail_lines,
-                        previous=True,
-                    )
-                    if prev_log:
-                        previous_parts.append(redact_secrets(prev_log))
-                except Exception:
-                    pass
-
-        return {
-            "current": "\n".join(current_parts),
-            "previous": "\n".join(previous_parts),
-        }
+        raw, _signals = self.collect_combined(namespace, deployment, pod_selector)
+        return raw

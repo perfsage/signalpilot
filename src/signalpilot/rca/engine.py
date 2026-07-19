@@ -8,10 +8,13 @@ Orchestrates:
 """
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 from signalpilot.models import (
     Analysis,
@@ -54,12 +57,18 @@ class RcaEngine:
         topology: Optional[TopologyBuilder] = None,
         deployment: Optional[str] = None,
         sources_used: Optional[list[str]] = None,
+        sources_succeeded: Optional[list[str]] = None,
+        collection_errors: Optional[list[str]] = None,
+        degraded: bool = False,
+        analysis_id: Optional[str] = None,
     ) -> Analysis:
         """Run all RCA rules and return a ranked Analysis."""
         start = time.monotonic()
         log_clusters = log_clusters or []
         regressions = regressions or []
         sources_used = sources_used or []
+        sources_succeeded = sources_succeeded or []
+        collection_errors = collection_errors or []
 
         ctx = RcaContext(
             signals=signals,
@@ -75,17 +84,20 @@ class RcaEngine:
             try:
                 found = rule_fn(ctx)
                 all_findings.extend(found)
-            except Exception:
-                pass  # rules must not break the engine
+            except Exception as exc:
+                logger.warning("RCA rule %s raised unexpectedly: %s", rule_fn.__name__, exc, exc_info=True)
 
         ranked = rank_findings(all_findings, topo=topology)
 
         elapsed = time.monotonic() - start
+        rev = deploy_change.to_revision if deploy_change else None
 
         return Analysis(
-            id=str(uuid.uuid4())[:12],
+            id=analysis_id or uuid.uuid4().hex[:12],
             ts=datetime.now(timezone.utc),
             namespace=namespace,
+            deployment=deployment,
+            revision=rev,
             deploy_change=deploy_change,
             regressions=regressions,
             log_clusters=log_clusters,
@@ -93,5 +105,8 @@ class RcaEngine:
             findings=ranked,
             narrative="",
             sources_used=sources_used,
+            sources_succeeded=sources_succeeded,
+            collection_errors=collection_errors,
+            degraded=degraded,
             duration_s=elapsed,
         )

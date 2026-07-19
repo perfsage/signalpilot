@@ -5,6 +5,7 @@
 # Usage:
 #   bash install.sh            — recommended: venv + auto-link to PATH
 #   bash install.sh --dev      — also install dev/test dependencies
+#   bash install.sh --llm      — install OpenAI/Anthropic optional deps
 #   bash install.sh --no-venv  — install into whatever Python is currently active
 #
 # After running this script, `signalpilot` will work in any new terminal
@@ -40,9 +41,10 @@ die()   {
 step() { echo -e "\n  ${BOLD}$*${RESET}"; }
 
 # ── args ─────────────────────────────────────────────────────────────────────
-DEV=false; USE_VENV=true
+DEV=false; USE_VENV=true; LLM=false
 for arg in "$@"; do
   [[ "$arg" == "--dev" ]]     && DEV=true
+  [[ "$arg" == "--llm" ]]     && LLM=true
   [[ "$arg" == "--no-venv" ]] && USE_VENV=false
 done
 
@@ -129,7 +131,11 @@ fi
 # ── 3. Install package ────────────────────────────────────────────────────────
 step "3/5  Installing SignalPilot"
 
-EXTRAS=""; $DEV && EXTRAS="[dev]"
+EXTRAS=""
+if $DEV && $LLM; then EXTRAS="[dev,llm]"
+elif $DEV; then EXTRAS="[dev]"
+elif $LLM; then EXTRAS="[llm]"
+fi
 
 if [[ -n "${VIRTUAL_ENV:-}" ]] && command -v uv &>/dev/null; then
   info "Installing with uv…"
@@ -138,15 +144,24 @@ if [[ -n "${VIRTUAL_ENV:-}" ]] && command -v uv &>/dev/null; then
     die "uv pip install failed." \
         "bash install.sh${DEV:+ --dev}  (check output above)"
 else
-  info "Upgrading pip  (old pip can't handle pyproject.toml installs)…"
-  "$PYTHON" -m pip install --upgrade pip --quiet 2>&1 || \
-    die "pip upgrade failed." "$PYTHON -m pip install --upgrade pip"
+  # Python 3.12+'s `venv` no longer bundles setuptools/wheel by default, and
+  # several transitive deps still ship setup.py-only sdists. Without `wheel`
+  # present, those fail to build with errors like "No module named 'wheel'"
+  # or "invalid command 'bdist_wheel'" — so install it explicitly up front.
+  info "Upgrading pip, setuptools, wheel  (old/missing versions break pyproject.toml + sdist installs)…"
+  "$PYTHON" -m pip install --upgrade pip setuptools wheel --quiet 2>&1 || \
+    die "pip/setuptools/wheel upgrade failed." \
+        "$PYTHON -m pip install --upgrade pip setuptools wheel"
   new_pip=$("$PYTHON" -m pip --version | awk '{print $2}')
-  ok "pip $new_pip"
+  ok "pip $new_pip (+ setuptools, wheel)"
   info "Installing…"
-  "$PYTHON" -m pip install -e ".${EXTRAS}" --quiet 2>&1 || \
+  "$PYTHON" -m pip install -e ".${EXTRAS}" || \
     die "pip install -e . failed." \
-        "bash install.sh${DEV:+ --dev}  (check output above)"
+        "1. Re-run with full output to see the real error:
+   $PYTHON -m pip install -e \".${EXTRAS}\"
+2. If it mentions 'wheel' or 'bdist_wheel', confirm wheel installed:
+   $PYTHON -m pip install --upgrade wheel setuptools
+3. Then retry: bash install.sh${DEV:+ --dev}"
 fi
 
 ok "Package installed"

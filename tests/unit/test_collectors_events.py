@@ -85,12 +85,30 @@ class TestEventsCollector:
             signals = collector.collect("default")
         assert signals == []
 
-    def test_deployment_field_selector_forwarded(self):
+    def test_deployment_scopes_to_matching_pod_events(self):
         collector, mock_api = _make_collector("events_warnings.json")
         since = datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp()
-        collector.collect("default", deployment="api-server", since_ts=since)
+        from signalpilot.kubernetes.pod_selector import PodSelector
+
+        selector = PodSelector(
+            namespace="default",
+            deployment="api-server",
+            pod_names=(
+                "api-server-7d9d4b8b5c-zzzzz",
+                "api-server-7d9d4b8b5c-abc12",
+                "api-server-7d9d4b8b5c-def34",
+                "api-server-7d9d4b8b5c-ghi56",
+            ),
+        )
+        signals = collector.collect(
+            "default",
+            deployment="api-server",
+            since_ts=since,
+            pod_selector=selector,
+        )
+        assert len(signals) == 4
         call_kwargs = mock_api.list_namespaced_event.call_args[1]
-        assert call_kwargs.get("field_selector") == "involvedObject.name=api-server"
+        assert call_kwargs.get("field_selector") is None
 
     def test_normal_events_severity_info(self):
         """Normal events must produce Severity.INFO signals (not be dropped)."""

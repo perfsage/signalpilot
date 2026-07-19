@@ -237,6 +237,112 @@ body {
 }
 .narrative-card p + p { margin-top: .65rem; }
 
+/* ── EXECUTIVE SUMMARY ──────────────────────────────────────────────────── */
+.summary-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0;
+  margin-bottom: 2rem;
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.summary-panel-header {
+  background: linear-gradient(90deg, var(--navy) 0%, var(--navy-mid) 100%);
+  color: #fff;
+  padding: .85rem 1.25rem;
+  font-size: .72rem;
+  font-weight: 800;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+.summary-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 720px) { .summary-grid { grid-template-columns: 1fr; } }
+.summary-cell {
+  padding: 1rem 1.25rem;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.summary-grid .summary-cell:nth-child(2n) { border-right: none; }
+.summary-label {
+  font-size: .62rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: .09em;
+  color: var(--text-light);
+  margin-bottom: .35rem;
+}
+.summary-value {
+  font-size: .88rem;
+  color: var(--text);
+  line-height: 1.55;
+}
+.summary-value.mono { font-family: var(--mono); font-size: .82rem; }
+.summary-findings { padding: .25rem 0; }
+.summary-finding {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: .75rem;
+  align-items: start;
+  padding: .85rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+.summary-finding:last-child { border-bottom: none; }
+.summary-finding .sev-badge { margin-top: .15rem; }
+.sf-title { font-weight: 700; font-size: .9rem; color: var(--text); margin-bottom: .2rem; }
+.sf-explain { font-size: .82rem; color: var(--text-muted); line-height: 1.55; }
+.sf-conf { font-size: .75rem; font-weight: 700; color: var(--navy); white-space: nowrap; }
+.summary-action {
+  padding: 1.1rem 1.25rem;
+  background: #F8FAFC;
+  border-top: 1px solid var(--border);
+}
+.summary-action-label {
+  font-size: .62rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: .09em;
+  color: var(--high);
+  margin-bottom: .45rem;
+}
+.summary-action-text { font-size: .88rem; color: var(--text); margin-bottom: .65rem; }
+.cmd-block {
+  display: block;
+  background: var(--navy);
+  color: #E2E8F0;
+  font-family: var(--mono);
+  font-size: .78rem;
+  padding: .75rem 1rem;
+  border-radius: 8px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.ai-narrative-wrap {
+  border-top: 1px solid var(--border);
+  padding: .75rem 1.25rem 1rem;
+  background: #FAFAF9;
+}
+.ai-narrative-wrap summary {
+  cursor: pointer;
+  font-size: .78rem;
+  font-weight: 700;
+  color: var(--navy);
+  user-select: none;
+}
+.ai-narrative-body {
+  margin-top: .75rem;
+  font-size: .86rem;
+  color: var(--text-muted);
+  line-height: 1.7;
+}
+.ai-narrative-body p + p { margin-top: .55rem; }
+
 /* ── SECTION HEADING ────────────────────────────────────────────────────── */
 .section-heading {
   display: flex;
@@ -597,6 +703,29 @@ body {
 .report-footer strong { color: rgba(255,255,255,.8); }
 .report-footer a { color: rgba(255,255,255,.55); text-decoration: none; }
 .report-footer a:hover { color: #fff; }
+
+/* ── STICKY REPORT NAV ──────────────────────────────────────────────────── */
+.report-nav {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: rgba(244,241,237,.92);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+  padding: .55rem 2rem;
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.report-nav a {
+  font-size: .78rem;
+  font-weight: 600;
+  color: var(--navy);
+  text-decoration: none;
+}
+.report-nav a:hover { text-decoration: underline; }
+.report-nav .sep { color: var(--border-md); }
 </style>
 </head>
 <body>
@@ -650,6 +779,18 @@ body {
     {% endif %}
   </div>
 </header>
+
+<nav class="report-nav">
+  <a href="/">← Dashboard</a>
+  <span class="sep">·</span>
+  <a href="#summary">Summary</a>
+  <span class="sep">·</span>
+  <a href="#findings">Findings</a>
+  {% if deploy_change %}
+  <span class="sep">·</span>
+  <a href="#deploy">Deploy Change</a>
+  {% endif %}
+</nav>
 
 {# ── MAIN ────────────────────────────────────────────────────────────────── #}
 <main class="container">
@@ -708,18 +849,106 @@ body {
     </div>
   </div>
 
-  {# Narrative #}
-  {% if analysis.narrative %}
-  <div class="narrative-card">
-    {% for para in analysis.narrative.split('\n\n') %}
-    <p>{{ para }}</p>
-    {% endfor %}
+  {# Executive summary — structured, scannable (not a wall of text) #}
+  <div class="section-heading" id="summary">📋 Executive Summary</div>
+  <div class="summary-panel">
+    <div class="summary-panel-header">What happened · What we found · What to do first</div>
+
+    <div class="summary-grid">
+      <div class="summary-cell">
+        <div class="summary-label">Scope</div>
+        <div class="summary-value">
+          Namespace <strong>{{ analysis.namespace }}</strong>
+          {% if analysis.deployment %} · Deployment <strong>{{ analysis.deployment }}</strong>{% endif %}
+        </div>
+      </div>
+      <div class="summary-cell">
+        <div class="summary-label">When</div>
+        <div class="summary-value">
+          {% if deploy_change %}
+          Deploy at <strong>{{ deploy_change.deploy_time.strftime('%Y-%m-%d %H:%M UTC') }}</strong><br>
+          Revision <span class="mono">{{ deploy_change.from_revision or '?' }} → {{ deploy_change.to_revision }}</span>
+          {% else %}
+          Scanned at <strong>{{ analysis.ts.strftime('%Y-%m-%d %H:%M UTC') }}</strong>
+          {% endif %}
+        </div>
+      </div>
+      {% if deploy_change and deploy_change.image_diffs %}
+      <div class="summary-cell" style="grid-column: 1 / -1; border-right: none;">
+        <div class="summary-label">Image change</div>
+        <div class="summary-value mono">
+          {{ deploy_change.image_diffs[0].from_image or 'none' }} → {{ deploy_change.image_diffs[0].to_image }}
+        </div>
+      </div>
+      {% endif %}
+      {% if deploy_change and deploy_change.git and deploy_change.git.suspect_commits %}
+      <div class="summary-cell" style="grid-column: 1 / -1; border-right: none;">
+        <div class="summary-label">Suspect commit (git)</div>
+        <div class="summary-value">
+          <span class="mono">{{ deploy_change.git.suspect_commits[0].sha[:8] }}</span>
+          — {{ deploy_change.git.suspect_commits[0].message[:100] }}
+          <span style="color:var(--text-light)">({{ deploy_change.git.suspect_commits[0].author }})</span>
+        </div>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if findings %}
+    <div class="summary-findings">
+      {% for f in findings[:5] %}
+      {% set fcss = f.severity | severity_css %}
+      <div class="summary-finding">
+        <span class="sev-badge {{ fcss }}">{{ fcss }}</span>
+        <div>
+          <div class="sf-title">{{ f.title }}</div>
+          <div class="sf-explain">{{ f.explanation[:280] }}{% if f.explanation | length > 280 %}…{% endif %}</div>
+        </div>
+        <div class="sf-conf">{{ f.confidence | pct }} conf.</div>
+      </div>
+      {% endfor %}
+      {% if findings | length > 5 %}
+      <div class="summary-finding" style="justify-content:center;color:var(--text-muted);font-size:.82rem;">
+        + {{ findings | length - 5 }} more finding(s) below ↓
+      </div>
+      {% endif %}
+    </div>
+
+    {% if findings[0].fixes %}
+    <div class="summary-action">
+      <div class="summary-action-label">⚡ Recommended first step</div>
+      <div class="summary-action-text">{{ findings[0].fixes[0].description }}</div>
+      {% if findings[0].fixes[0].kubectl_snippet %}
+      <code class="cmd-block">{{ findings[0].fixes[0].kubectl_snippet }}</code>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% else %}
+    <div class="summary-findings">
+      <div class="summary-finding" style="grid-template-columns:1fr;">
+        <div>
+          <div class="sf-title" style="color:var(--low)">✅ No significant issues</div>
+          <div class="sf-explain">All {{ analysis.sources_used | length }} signal source(s) were analyzed. No actionable findings above the noise threshold.</div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if analysis.narrative and analysis.ai_polished %}
+    <details class="ai-narrative-wrap">
+      <summary>🧠 AI-enhanced narrative (optional detail)</summary>
+      <div class="ai-narrative-body">
+        {% for para in analysis.narrative.split('\n\n') %}
+        <p>{{ para }}</p>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
   </div>
-  {% endif %}
 
   {# Deploy change #}
   {% if deploy_change %}
-  <div class="section-heading">🚀 Deployment Change</div>
+  <div class="section-heading" id="deploy">🚀 Deployment Change</div>
   <div class="deploy-card">
     <div class="deploy-header-row">
       <span class="deploy-name-badge">{{ deploy_change.deployment }}</span>
@@ -780,7 +1009,7 @@ body {
     <div class="healthy-desc">No significant anomalies found across {{ analysis.sources_used | length }} data source(s). Keep monitoring.</div>
   </div>
   {% else %}
-  <div class="section-heading">🔍 Findings ({{ findings | length }})</div>
+  <div class="section-heading" id="findings">🔍 Findings ({{ findings | length }})</div>
 
   {% for finding in findings %}
   {% set css = finding.severity | severity_css %}

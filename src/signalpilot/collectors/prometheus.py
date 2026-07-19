@@ -59,7 +59,11 @@ class PrometheusCollector(BaseCollector):
         return False
 
     def collect(
-        self, namespace: str, deployment: Optional[str] = None, since_ts: Optional[float] = None
+        self,
+        namespace: str,
+        deployment: Optional[str] = None,
+        since_ts: Optional[float] = None,
+        **kwargs,
     ) -> list[Signal]:
         if not self._base_url and not self.is_available():
             return []

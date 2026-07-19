@@ -141,6 +141,8 @@ class DeployChange(BaseModel):
     config_ref_changes: list[str] = Field(default_factory=list)
     replica_diff: Optional[tuple[int, int]] = None
     git: Optional[GitChange] = None
+    pod_annotations: dict[str, str] = Field(default_factory=dict)
+    pod_labels: dict[str, str] = Field(default_factory=dict)
 
 
 class LogCluster(BaseModel):
@@ -231,6 +233,8 @@ class Analysis(BaseModel):
     id: str = Field(min_length=1)
     ts: datetime
     namespace: str
+    deployment: Optional[str] = None
+    revision: Optional[str] = None
     deploy_change: Optional[DeployChange]
     regressions: list[RegressionWindow] = Field(default_factory=list)
     log_clusters: list[LogCluster] = Field(default_factory=list)
@@ -238,4 +242,8 @@ class Analysis(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     narrative: str = ""
     sources_used: list[str] = Field(default_factory=list)
+    sources_succeeded: list[str] = Field(default_factory=list)
+    collection_errors: list[str] = Field(default_factory=list)
+    degraded: bool = False
+    ai_polished: bool = False
     duration_s: Optional[float] = None

@@ -11,9 +11,10 @@ Commands:
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -24,8 +25,16 @@ from rich.table import Table
 from rich.text import Text
 
 from signalpilot.analysis.options import AnalysisOptions
+from signalpilot.analysis.window import (
+    TimeWindow,
+    WindowError,
+    default_baseline,
+    parse_window,
+    validate_baseline,
+)
 from signalpilot.config import get_settings
 from signalpilot.models import Analysis, Severity
+from signalpilot.report.json_envelope import to_envelope
 
 app = typer.Typer(
     name="signalpilot",
@@ -35,6 +44,7 @@ app = typer.Typer(
 config_app = typer.Typer(help="Persist settings to .signalpilot/config.json")
 app.add_typer(config_app, name="config")
 console = Console()
+err_console = Console(stderr=True)
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +58,122 @@ def _run_analysis(
     from signalpilot.analysis.pipeline import AnalysisPipeline
 
     return AnalysisPipeline().run(options, output, quiet, on_progress=on_progress)
+
+
+_WINDOW_HELP = (
+    "Analyse START..END instead of the latest deploy "
+    "(RFC 3339 with offset, epoch s/ms, now, now-30m)"
+)
+_BASELINE_HELP = "Baseline START..END (default: the same length just before --window)"
+_RUN_ID_HELP = "Load-test run id recorded on the analysis (needs --window)"
+_FORMAT_HELP = "Output format: text (default) or json (versioned envelope on stdout)"
+
+
+def _json_mode(output_format: str) -> bool:
+    if output_format not in ("text", "json"):
+        raise typer.BadParameter(f"'{output_format}' is not one of: text, json", param_hint="--format")
+    return output_format == "json"
+
+
+def _window_options(
+    window: Optional[str], baseline_window: Optional[str], run_id: Optional[str]
+) -> tuple[Optional[TimeWindow], Optional[TimeWindow]]:
+    if window is None:
+        if baseline_window is not None or run_id is not None:
+            raise typer.BadParameter(
+                "--baseline-window and --run-id need --window", param_hint="--window"
+            )
+        return None, None
+    now = datetime.now(timezone.utc)
+    try:
+        parsed = parse_window(window, now)
+    except WindowError as exc:
+        raise typer.BadParameter(
+            f"invalid value '{window}': {exc}", param_hint="--window"
+        ) from exc
+    if baseline_window is None:
+        return parsed, default_baseline(parsed)
+    try:
+        baseline = parse_window(baseline_window, now)
+        validate_baseline(baseline, parsed)
+    except WindowError as exc:
+        raise typer.BadParameter(
+            f"invalid value '{baseline_window}': {exc}", param_hint="--baseline-window"
+        ) from exc
+    return parsed, baseline
+
+
+def _run_or_exit(
+    options: AnalysisOptions,
+    output: Optional[Path],
+    *,
+    pipeline_quiet: bool,
+    show_errors: bool,
+    json_mode: bool,
+) -> Analysis:
+    try:
+        return _run_analysis(options, output, pipeline_quiet or json_mode)
+    except (ValueError, RuntimeError) as exc:
+        if json_mode:
+            err_console.print(str(exc), markup=False)
+        elif show_errors:
+            console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+
+def _run_batch_or_exit(
+    options: AnalysisOptions, output: Optional[Path], *, quiet: bool, json_mode: bool
+) -> Analysis:
+    from signalpilot.analysis.batch import run_all_deployments
+
+    try:
+        analysis = run_all_deployments(options)
+    except ValueError as exc:
+        if json_mode:
+            err_console.print(str(exc), markup=False)
+        elif not quiet:
+            console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    if output:
+        from signalpilot.report.html import generate_html_report
+
+        generate_html_report(analysis, output_path=output)
+        if not quiet and not json_mode:
+            console.print(f"[green]Report written to {output}[/green]")
+    return analysis
+
+
+def _deliver(
+    analysis: Analysis,
+    *,
+    json_out: Optional[Path],
+    quiet: bool,
+    json_mode: bool,
+    slack: bool,
+    gate: bool,
+) -> None:
+    settings = get_settings()
+    if json_out:
+        json_out.write_text(analysis.model_dump_json(indent=2))
+    if json_mode:
+        typer.echo(json.dumps(to_envelope(analysis)))
+    elif not quiet:
+        _print_analysis(analysis)
+    if slack and settings.slack_webhook_url:
+        from signalpilot.integrations.slack import send_slack_alert
+
+        send_slack_alert(analysis, settings.slack_webhook_url)
+    if gate:
+        from signalpilot.integrations.gate import gate_check
+
+        out = err_console if json_mode else console
+        threshold = settings.gate_severity_threshold
+        if analysis.degraded:
+            out.print("[red]Gate FAILED: analysis ran in degraded mode[/red]")
+            raise typer.Exit(1)
+        if not gate_check(analysis, threshold):
+            out.print(f"[red]Gate FAILED: findings at or above {threshold.value}[/red]")
+            raise typer.Exit(1)
 
 
 @app.command()
@@ -80,98 +206,38 @@ def analyze(
     ai: bool = typer.Option(
         False, "--ai", help="Run LLM narrative polish after deterministic analysis (phase 2)"
     ),
+    window: Optional[str] = typer.Option(None, "--window", help=_WINDOW_HELP),
+    baseline_window: Optional[str] = typer.Option(None, "--baseline-window", help=_BASELINE_HELP),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help=_RUN_ID_HELP),
+    output_format: str = typer.Option("text", "--format", help=_FORMAT_HELP),
 ) -> None:
     """Run full RCA analysis on a namespace."""
-    settings = get_settings()
+    json_mode = _json_mode(output_format)
+    analysis_window, baseline = _window_options(window, baseline_window, run_id)
     if all_deployments:
-        from signalpilot.analysis.batch import run_all_deployments
-
+        if analysis_window is not None:
+            raise typer.BadParameter(
+                "window analysis of all deployments is not supported in 1.1", param_hint="--window"
+            )
+        options = AnalysisOptions(
+            namespace=namespace, git_repo=git_repo, deep_network=deep_network, run_ai=ai
+        )
+        analysis = _run_batch_or_exit(options, output, quiet=quiet, json_mode=json_mode)
+    else:
         options = AnalysisOptions(
             namespace=namespace,
+            deployment=deployment,
             git_repo=git_repo,
             deep_network=deep_network,
             run_ai=ai,
+            window=analysis_window,
+            baseline=baseline,
+            run_id=run_id,
         )
-        try:
-            analysis = run_all_deployments(options)
-        except ValueError as exc:
-            if not quiet:
-                console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(1) from exc
-        if output:
-            from signalpilot.report.html import generate_html_report
-
-            generate_html_report(analysis, output_path=output)
-            if not quiet:
-                console.print(f"[green]Report written to {output}[/green]")
-        if json_out:
-            json_out.write_text(analysis.model_dump_json(indent=2))
-        if not quiet:
-            _print_analysis(analysis)
-        if slack and settings.slack_webhook_url:
-            from signalpilot.integrations.slack import send_slack_alert
-
-            send_slack_alert(analysis, settings.slack_webhook_url)
-        if gate:
-            from signalpilot.integrations.gate import gate_check
-
-            threshold = settings.gate_severity_threshold
-            if analysis.degraded:
-                console.print("[red]Gate FAILED: analysis ran in degraded mode[/red]")
-                raise typer.Exit(1)
-            if not gate_check(analysis, threshold):
-                console.print(
-                    f"[red]Gate FAILED: findings at or above {threshold.value}[/red]"
-                )
-                raise typer.Exit(1)
-        return
-
-    options = AnalysisOptions(
-        namespace=namespace,
-        deployment=deployment,
-        git_repo=git_repo,
-        deep_network=deep_network,
-        run_ai=ai,
-    )
-
-    try:
-        analysis = _run_analysis(options, output, quiet)
-    except (ValueError, RuntimeError) as exc:
-        if not quiet:
-            console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1) from exc
-    except Exception as exc:
-        from signalpilot.collectors.registry import InsufficientDataError
-
-        if isinstance(exc, InsufficientDataError):
-            if not quiet:
-                console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(1) from exc
-        raise
-
-    if json_out:
-        json_out.write_text(analysis.model_dump_json(indent=2))
-
-    if not quiet:
-        _print_analysis(analysis)
-
-    if slack and settings.slack_webhook_url:
-        from signalpilot.integrations.slack import send_slack_alert
-
-        send_slack_alert(analysis, settings.slack_webhook_url)
-
-    if gate:
-        from signalpilot.integrations.gate import gate_check
-
-        threshold = settings.gate_severity_threshold
-        if analysis.degraded:
-            console.print("[red]Gate FAILED: analysis ran in degraded mode[/red]")
-            raise typer.Exit(1)
-        if not gate_check(analysis, threshold):
-            console.print(
-                f"[red]Gate FAILED: findings at or above {threshold.value}[/red]"
-            )
-            raise typer.Exit(1)
+        analysis = _run_or_exit(
+            options, output, pipeline_quiet=quiet, show_errors=not quiet, json_mode=json_mode
+        )
+    _deliver(analysis, json_out=json_out, quiet=quiet, json_mode=json_mode, slack=slack, gate=gate)
 
 
 @app.command()
@@ -190,18 +256,31 @@ def gate(
     markdown: Optional[Path] = typer.Option(
         None, "--markdown", help="Write Markdown summary to this path"
     ),
+    window: Optional[str] = typer.Option(None, "--window", help=_WINDOW_HELP),
+    baseline_window: Optional[str] = typer.Option(None, "--baseline-window", help=_BASELINE_HELP),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help=_RUN_ID_HELP),
+    output_format: str = typer.Option("text", "--format", help=_FORMAT_HELP),
 ) -> None:
     """CI/CD gate: exit 1 if findings at or above threshold severity."""
+    json_mode = _json_mode(output_format)
+    out = err_console if json_mode else console
     try:
         sev_threshold = Severity(threshold)
     except ValueError:
-        console.print(
+        out.print(
             f"[red]Invalid threshold '{threshold}'. Use: critical/high/medium/low/info[/red]"
         )
         raise typer.Exit(2)
 
-    options = AnalysisOptions(namespace=namespace, deployment=deployment)
-    analysis = _run_analysis(options, None, True)
+    analysis_window, baseline = _window_options(window, baseline_window, run_id)
+    options = AnalysisOptions(
+        namespace=namespace,
+        deployment=deployment,
+        window=analysis_window,
+        baseline=baseline,
+        run_id=run_id,
+    )
+    analysis = _run_or_exit(options, None, pipeline_quiet=True, show_errors=True, json_mode=json_mode)
 
     from signalpilot.integrations.gate import (
         gate_check,
@@ -211,20 +290,20 @@ def gate(
 
     if junit_xml:
         generate_junit_xml(analysis, junit_xml)
+    md_summary = generate_markdown_summary(analysis)
     if markdown:
-        markdown.write_text(generate_markdown_summary(analysis))
+        markdown.write_text(md_summary)
 
     passed = gate_check(analysis, sev_threshold) and not analysis.degraded
-
-    md_summary = generate_markdown_summary(analysis)
-    console.print(md_summary)
+    if json_mode:
+        typer.echo(json.dumps(to_envelope(analysis)))
+    out.print(md_summary)
 
     if not passed:
         reason = "degraded collection" if analysis.degraded else f"{threshold.upper()}+ findings"
-        console.print(f"[red bold]❌ Gate FAILED[/red bold]: {reason}")
+        out.print(f"[red bold]❌ Gate FAILED[/red bold]: {reason}")
         raise typer.Exit(1)
-    else:
-        console.print("[green bold]✅ Gate PASSED[/green bold]")
+    out.print("[green bold]✅ Gate PASSED[/green bold]")
 
 
 @app.command()

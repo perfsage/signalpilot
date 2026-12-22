@@ -25,7 +25,10 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 ### Changed
 
-- In window analysis without a rollout, findings and the narrative refer to the analysis window, and no rollback is suggested. Log patterns are not marked new when the baseline logs are empty or truncated.
+- In window analysis without a rollout, findings and the narrative refer to the analysis window, and no rollback is suggested. Log patterns are not marked new when the baseline logs are empty, or when they appear only in containers whose baseline was cut off by the tail limit. Image pull errors suggest a rollback only when a rollout was found.
+- A flat non-zero baseline also needs `regression_min_pct_change` before an increase counts as a regression.
+- Application metrics without a `pod` label, which cannot be scoped to `--deployment`, are reported as a coverage note.
+- Credentials in the Prometheus URL are sent as basic auth and no longer appear in errors, logs, reports, `config show` or the settings API.
 - A container with no logs to give (waiting to start, image pull failure) no longer marks the analysis as degraded.
 - Range queries keep zero samples, and a flat baseline now counts as a regression when the increase exceeds a per-metric minimum (`regression_min_delta`), so a rise from no errors is reported.
 - Error-rate and latency queries are scoped to `--deployment`.

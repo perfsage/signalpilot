@@ -95,6 +95,7 @@ class AnalysisPipeline:
         from signalpilot.collectors.registry import CollectorRegistry, InsufficientDataError
         from signalpilot.detect.regression import detect_regressions
         from signalpilot.kubernetes.pod_selector import resolve_pod_selector
+        from signalpilot.models import SourceCoverage
         from signalpilot.timeline import SignalTimeline
         from signalpilot.topology import TopologyBuilder
 
@@ -315,6 +316,10 @@ class AnalysisPipeline:
             sources_succeeded=collection.succeeded,
             collection_errors=collection_errors,
             degraded=degraded,
+            coverage=[
+                SourceCoverage(source=name, status="partial", detail="; ".join(notes))
+                for name, notes in collection.notes.items()
+            ],
         )
 
     def _execute_window(
@@ -383,6 +388,7 @@ class AnalysisPipeline:
                 collected.baseline_logs,
                 collected.window_logs,
                 max_clusters=settings.log_max_clusters,
+                incomplete_after_logs=collected.incomplete_window_logs,
             )
             if (collected.baseline_logs or collected.window_logs)
             else []

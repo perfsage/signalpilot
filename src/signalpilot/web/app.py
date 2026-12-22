@@ -979,6 +979,7 @@ def create_app() -> FastAPI:
     def get_settings_api() -> dict:
         from pathlib import Path
 
+        from signalpilot.collectors.prometheus import split_userinfo
         from signalpilot.config import get_settings
         from signalpilot.narrate.deps import llm_deps_available
         from signalpilot.storage.config_store import load_user_config
@@ -992,7 +993,7 @@ def create_app() -> FastAPI:
             "llm_api_key_set": bool(s.llm_api_key),
             "llm_deps_installed": bool(provider and llm_deps_available(provider)),
             "llm_install_hint": "pip install 'signalpilot[llm]'",
-            "prometheus_url": s.prometheus_url or "",
+            "prometheus_url": split_userinfo(s.prometheus_url or "")[0],
             "default_git_repo": user.default_git_repo or s.git_repo or "",
             "auto_ai_narrative": user.auto_ai_narrative,
         }
@@ -1001,12 +1002,17 @@ def create_app() -> FastAPI:
     def update_settings_api(payload: SettingsUpdate) -> dict:
         from pathlib import Path
 
+        from signalpilot.collectors.prometheus import split_userinfo
         from signalpilot.config import get_settings
         from signalpilot.storage.config_store import load_user_config, save_user_config
 
         settings = get_settings()
         cfg = load_user_config(Path(settings.data_dir))
         updates = payload.model_dump(exclude_none=True)
+        current = cfg.prometheus_url or settings.prometheus_url
+        if current and updates.get("prometheus_url") == split_userinfo(current)[0]:
+            # The form posts back the redacted URL; keep the stored one with its credentials.
+            del updates["prometheus_url"]
         if updates:
             cfg = cfg.model_copy(update=updates)
             save_user_config(Path(settings.data_dir), cfg)

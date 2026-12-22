@@ -33,6 +33,8 @@ class CollectionResult:
     errors: list[str] = field(default_factory=list)
     succeeded: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    # Limitations worth reporting that are not failures: source name -> notes
+    notes: dict[str, list[str]] = field(default_factory=dict)
 
 
 class InsufficientDataError(RuntimeError):
@@ -146,6 +148,10 @@ class CollectorRegistry:
                 else:
                     result.signals.extend(batch or [])
                     result.succeeded.append(name)
+
+        for collector in selected:
+            if isinstance(collector, PrometheusCollector) and collector.notes:
+                result.notes[collector.name] = list(collector.notes)
 
         for name, reason in self.unavailable.items():
             if name not in exclude:

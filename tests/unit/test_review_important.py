@@ -124,7 +124,7 @@ def _collect(logs: WindowLogs, signals: Optional[list[Signal]] = None) -> Window
     [
         (WindowLogs("INFO ok", "ERROR x", [], False, []), True),
         (WindowLogs("", "ERROR x", [], False, []), False),
-        (WindowLogs("INFO ok", "ERROR x", [], True, []), False),
+        (WindowLogs("INFO ok", "ERROR x", [], True, []), True),
     ],
 )
 def test_baseline_reliability(logs: WindowLogs, reliable: bool) -> None:

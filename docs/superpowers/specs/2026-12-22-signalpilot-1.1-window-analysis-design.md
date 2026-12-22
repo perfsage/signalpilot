@@ -114,9 +114,9 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 
 **Low values.** Range queries keep every sample, including zeros (severity still follows the thresholds); instant mode keeps skipping values below 1 %. The error ratio uses `(errors or 0 * total) / total` so a pod that has never returned a 5xx has a zero baseline. Error-rate and latency queries are scoped with `pod=~"<deployment>-.*"` like the CPU and memory queries; latency is `histogram_quantile(q, sum by (le, pod) (rate(…)))`.
 
-**Flat baselines.** When the baseline standard deviation is zero the z-score is undefined, so a regression is an increase above a per-metric minimum (`regression_min_delta`: error rate 0.01, throttle 0.05, latency 0.05 s, …). `pct_change` is relative to `max(|before|, minimum)`. IQR filtering is skipped when the IQR is zero.
+**Flat baselines.** When the baseline standard deviation is zero the z-score is undefined, so a regression is an increase above a per-metric minimum (`regression_min_delta`: error rate 0.01, throttle 0.05, latency 0.05 s, …). The increase must also reach `regression_min_pct_change`, unless the baseline is exactly zero. `pct_change` is relative to `max(|before|, minimum)`. IQR filtering is skipped when the IQR is zero.
 
-**Wording and new log patterns.** Without a rollout, findings and the narrative speak of the analysis window and offer no rollback. If baseline logs are empty or truncated, no log pattern is marked new and coverage says so.
+**Wording and new log patterns.** Without a rollout, findings and the narrative speak of the analysis window and offer no rollback. If baseline logs are empty, no log pattern is marked new. Completeness is judged per container: a container's baseline is complete if it returned fewer lines than the tail limit or its earliest timestamped line is at or before `baseline.start`; patterns seen only in containers with incomplete baselines are not marked new. Coverage says which applies. Rollback fixes (including for image pull errors) are offered only when a rollout was found.
 
 ### 4.2 Prometheus fixes (also apply outside window mode)
 
@@ -148,6 +148,10 @@ The HTML report autoescapes every value (the template's `.j2` suffix previously 
 | Docs | README section, `docs/JSON_OUTPUT.md`, CHANGELOG 1.1.0, version 1.1.0 |
 
 **Strict JSON.** The envelope is written with `allow_nan=False`; a NaN or infinite number fails with exit 1 and a stderr message naming its JSON path. Time values outside the supported range are usage errors (exit 2).
+
+**Metrics without a `pod` label.** If a deployment-scoped error-rate or latency query is empty while the namespace has that metric without a `pod` label, Prometheus coverage is `partial` with a note; the analysis is not degraded.
+
+**Credentials.** `user:password@` in the Prometheus URL is sent as basic auth and removed from every URL shown in errors, logs, JSON, HTML, `config show` and the settings API.
 
 ### 4.4 Known limitations (not addressed in 1.1)
 

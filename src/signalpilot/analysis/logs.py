@@ -11,7 +11,7 @@ Provides:
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Optional
 
 from drain3 import TemplateMiner
@@ -51,9 +51,13 @@ def cluster_logs(
     before_logs: str,
     after_logs: str,
     max_clusters: int = 200,
+    incomplete_after_logs: str = "",
 ) -> list[LogCluster]:
     """
     Cluster log lines using drain3. Compare before/after deploy windows.
+
+    *incomplete_after_logs* is the part of *after_logs* that came from sources with an
+    incomplete baseline; a template seen only there is never marked new.
 
     Returns LogCluster objects sorted by:
     1. is_new=True first
@@ -75,11 +79,17 @@ def cluster_logs(
 
     after_counts: dict[str, int] = defaultdict(int)
     after_samples: dict[str, list[str]] = defaultdict(list)
+    unverified = Counter(ln for ln in incomplete_after_logs.splitlines() if ln.strip())
+    verified_clusters: set[str] = set()
     for line in after_lines:
         result = miner.add_log_message(line)
         if result:
             cluster_id = str(result["cluster_id"])
             after_counts[cluster_id] += 1
+            if unverified[line] > 0:
+                unverified[line] -= 1
+            else:
+                verified_clusters.add(cluster_id)
             if len(after_samples[cluster_id]) < 5:
                 after_samples[cluster_id].append(line)
 
@@ -97,7 +107,7 @@ def cluster_logs(
         ca = after_counts.get(cid, 0)
         template = templates.get(cid, cid)
         _latency_kw = re.compile(r"(?i)\b(slow|latency|p95|p99|timeout|warn|warning)\b")
-        is_new = cb == 0 and ca > 0 and bool(
+        is_new = cb == 0 and cid in verified_clusters and bool(
             ERROR_PATTERN.search(template) or _latency_kw.search(template)
         )
         clusters.append(

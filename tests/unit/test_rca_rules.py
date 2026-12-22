@@ -182,7 +182,11 @@ class TestRuleImagePullError:
         assert findings[0].confidence >= 0.95
 
     def test_includes_rollback_fix(self):
-        ctx = make_ctx(signals=[make_sig(SignalKind.IMAGE_PULL_ERROR)])
+        dc = DeployChange(
+            deployment="api", namespace="ns",
+            from_revision="1", to_revision="2", deploy_time=T0,
+        )
+        ctx = make_ctx(signals=[make_sig(SignalKind.IMAGE_PULL_ERROR)], deploy_change=dc)
         finding = rule_image_pull_error(ctx)[0]
         assert any(f.kind == "rollback" for f in finding.fixes)
 

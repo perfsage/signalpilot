@@ -292,6 +292,16 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
     if ctx.deploy_change and ctx.deploy_change.image_diffs:
         bad_image = ctx.deploy_change.image_diffs[0].to_image
 
+    workload = ctx.deployment or sig.target.name.rsplit("-", 2)[0]
+    rollback = [
+        Fix(
+            description="Roll back to previous image",
+            kind="rollback",
+            kubectl_snippet=f"kubectl rollout undo deployment/{workload}",
+            expected_improvement="Pods should start pulling the previous working image",
+        )
+    ] if ctx.deploy_change else []
+
     return [Finding(
         id=_finding_id(),
         title="ImagePullBackOff — container image cannot be pulled",
@@ -311,16 +321,11 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
                 kind="info",
                 kubectl_snippet=(
                     f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or sig.target.name.rsplit('-', 2)[0]}"
+                    f"-l app={workload}"
                 ),
                 expected_improvement="Confirm exact error (auth vs tag not found)",
             ),
-            Fix(
-                description="Roll back to previous image",
-                kind="rollback",
-                kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or sig.target.name.rsplit('-', 2)[0]}",
-                expected_improvement="Pods should start pulling the previous working image",
-            ),
+            *rollback,
         ],
         rule_id="image_pull_error",
     )]

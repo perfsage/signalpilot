@@ -106,7 +106,8 @@ def detect_regressions(
         z_score = compute_z_score(before_vals, after_vals)
         # Every tracked metric is higher-is-worse, so an improvement is never a regression.
         if len(before_vals) > 1 and float(np.std(before_vals, ddof=1)) < 1e-9:
-            is_regression = delta > floor  # flat baseline: z-score is undefined
+            # Flat baseline, z-score undefined. A rise from zero has no meaningful percentage.
+            is_regression = delta > floor and (before_mean == 0 or pct_change >= min_pct)
         else:
             is_regression = delta > 0 and z_score >= z_threshold and pct_change >= min_pct
 

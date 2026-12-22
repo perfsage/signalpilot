@@ -133,6 +133,8 @@ signalpilot analyze shop --window now-30m..now --format json        # machine-re
 signalpilot gate shop -d checkout --window now-30m..now --junit-xml sp.xml
 ```
 
+With `--deployment`, Prometheus queries select pods by the `pod` label (`pod=~"<deployment>-.*"`). Application metrics (`http_requests_total` or `requests_total`, and the request-duration histograms) need that label; without it they cannot be scoped to one deployment, so they are left out and the report says so.
+
 Times can be RFC 3339 with an offset, epoch seconds or milliseconds, `now`, or `now-30m`. Windows that ended more than 5 minutes ago need Prometheus. The JSON contract is documented in [`docs/JSON_OUTPUT.md`](docs/JSON_OUTPUT.md).
 
 ### More commands you’ll actually use

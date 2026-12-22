@@ -36,6 +36,7 @@ class WindowCollection:
     succeeded: list[str]
     degraded: bool
     baseline_reliable: bool = True
+    incomplete_window_logs: str = ""
 
 
 def collect_for_window(
@@ -98,6 +99,7 @@ def collect_for_window(
     baseline_logs = ""
     window_logs = ""
     baseline_reliable = False
+    incomplete_window_logs = ""
     try:
         collected_logs = logs.collect_window(namespace, deployment, pod_selector, baseline, window, now)
     except Exception as exc:
@@ -109,7 +111,8 @@ def collect_for_window(
         rca_signals.extend(collected_logs.signals)
         if collected_logs.degraded:
             errors.extend(f"logs: {failure}" for failure in collected_logs.failures)
-        baseline_reliable = bool(baseline_logs.strip()) and not collected_logs.truncated
+        baseline_reliable = bool(baseline_logs.strip())
+        incomplete_window_logs = collected_logs.incomplete_window_text
         coverage.append(_logs_coverage(collected_logs, settings))
 
     return WindowCollection(
@@ -129,6 +132,7 @@ def collect_for_window(
         succeeded=list(result.succeeded),
         degraded=bool(errors),
         baseline_reliable=baseline_reliable,
+        incomplete_window_logs=incomplete_window_logs,
     )
 
 
@@ -184,7 +188,12 @@ def _registry_coverage(
             detail = next((e for e in result.errors if e.startswith(f"{name}:")), "collector failed")
             coverage.append(SourceCoverage(source=name, status="failed", detail=detail))
         elif name == "prometheus":
-            coverage.append(SourceCoverage(source=name, status="ok", detail=f"range query, step {step_s}s"))
+            notes = result.notes.get(name, [])
+            coverage.append(SourceCoverage(
+                source=name,
+                status="partial" if notes else "ok",
+                detail="; ".join([f"range query, step {step_s}s", *notes]),
+            ))
         elif name == "events" and now - baseline.start > EVENT_RETENTION:
             hours = (now - baseline.start).total_seconds() / 3600
             coverage.append(SourceCoverage(
@@ -205,9 +214,13 @@ def _logs_coverage(collected: WindowLogs, settings: Settings) -> SourceCoverage:
     if collected.failures:
         notes.append("could not read " + "; ".join(collected.failures))
     empty_baseline = not collected.baseline_text.strip()
-    if empty_baseline or collected.truncated:
-        cause = "empty" if empty_baseline else "truncated"
-        notes.append(f"baseline logs are {cause}; new-pattern detection skipped")
+    if empty_baseline:
+        notes.append("baseline logs are empty; new-pattern detection skipped")
+    elif collected.incomplete_window_text:
+        notes.append(
+            "some containers' baselines are incomplete; new-pattern detection skipped for "
+            "patterns seen only in them"
+        )
     notes.append("only pods that still exist can be read")
     partial = collected.truncated or bool(collected.failures) or empty_baseline
     status: Literal["ok", "partial"] = "partial" if partial else "ok"

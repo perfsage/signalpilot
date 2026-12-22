@@ -147,6 +147,19 @@ def _restart_count(pod: client.V1Pod, container_name: str) -> int:
     return next((s.restart_count or 0 for s in statuses if s.name == container_name), 0)
 
 
+def _reaches_back_to(lines: list[str], start: datetime, tail_lines: int) -> bool:
+    """True if the tail cap was not hit, or the earliest timestamped line is at or before *start*."""
+    if len(lines) < tail_lines:
+        return True
+    for line in lines:
+        try:
+            ts = datetime.fromisoformat(line.partition(" ")[0])
+        except ValueError:
+            continue
+        return (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)) <= start
+    return False
+
+
 def _split_timestamped(
     lines: list[str], baseline: TimeWindow, window: TimeWindow
 ) -> tuple[list[str], list[str]]:
@@ -188,6 +201,8 @@ class WindowLogs:
     truncated: bool
     failures: list[str]
     degraded: bool = False
+    # Window lines from containers whose logs do not reach back to the baseline start
+    incomplete_window_text: str = ""
 
 
 class LogsCollector(BaseCollector):
@@ -403,6 +418,7 @@ class LogsCollector(BaseCollector):
         since_seconds = max(1, math.ceil((now - baseline.start).total_seconds()))
         baseline_parts: list[str] = []
         window_parts: list[str] = []
+        incomplete_parts: list[str] = []
         signals: list[Signal] = []
         failures: list[str] = []
         truncated = False
@@ -460,12 +476,17 @@ class LogsCollector(BaseCollector):
                 if during:
                     text = redact_secrets("\n".join(during))
                     window_parts.append(text)
+                    if not all(
+                        _reaches_back_to(lines, baseline.start, self._tail_lines) for lines in reads
+                    ):
+                        incomplete_parts.append(text)
                     signals.append(
                         self._signal_for_log(pod_name, namespace, container.name, text, window.end)
                     )
         return WindowLogs(
             baseline_text="\n".join(baseline_parts),
             window_text="\n".join(window_parts),
+            incomplete_window_text="\n".join(incomplete_parts),
             signals=signals,
             truncated=truncated,
             failures=failures,

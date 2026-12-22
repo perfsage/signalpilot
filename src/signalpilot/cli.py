@@ -69,6 +69,13 @@ _RUN_ID_HELP = "Load-test run id recorded on the analysis (needs --window)"
 _FORMAT_HELP = "Output format: text (default) or json (versioned envelope on stdout)"
 
 
+def _shown_url(url: Optional[str]) -> str:
+    """*url* without any credentials, for display."""
+    from signalpilot.collectors.prometheus import split_userinfo
+
+    return split_userinfo(url)[0] if url else ""
+
+
 def _json_mode(output_format: str) -> bool:
     if output_format not in ("text", "json"):
         raise typer.BadParameter(f"'{output_format}' is not one of: text, json", param_hint="--format")
@@ -434,7 +441,7 @@ def config_show() -> None:
     user = load_user_config(Path(settings.data_dir))
     console.print(f"[bold]Data dir:[/bold] {escape(settings.data_dir)}")
     console.print(f"[bold]Database:[/bold] {escape(str(Path(settings.data_dir) / 'signalpilot.db'))}")
-    console.print(f"[bold]Prometheus:[/bold] {escape(settings.prometheus_url or '(auto-detect in cluster)')}")
+    console.print(f"[bold]Prometheus:[/bold] {escape(_shown_url(settings.prometheus_url) or '(auto-detect in cluster)')}")
     console.print(f"[bold]Git repo default:[/bold] {escape(user.default_git_repo or settings.git_repo or '(none)')}")
     console.print(f"[bold]LLM provider:[/bold] {escape(settings.llm_provider or '(template only)')}")
     console.print(f"[bold]LLM key set:[/bold] {'yes' if settings.llm_api_key else 'no'}")
@@ -612,7 +619,7 @@ def size_cmd(
             console.print(f"[green]No sizing recommendations for '{escape(namespace)}'[/green]")
         return
 
-    table = Table(title=f"Cluster Sizing — {namespace}", show_header=True, header_style="bold cyan")
+    table = Table(title=f"Cluster Sizing — {escape(namespace)}", show_header=True, header_style="bold cyan")
     table.add_column("Deployment", min_width=16)
     table.add_column("Container", min_width=12)
     table.add_column("Urgency", min_width=8)

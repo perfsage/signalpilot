@@ -17,8 +17,10 @@ runs range queries and returns one signal per sample point.
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
+from urllib.parse import unquote
 
 import httpx
 
@@ -35,6 +37,8 @@ COMMON_PROMETHEUS_URLS = [
     "http://monitoring-prometheus:9090",
 ]
 
+_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*://)?(.*)@")
+
 Point = tuple[dict[str, str], datetime, float]
 Fetch = Callable[[str], list[Point]]
 
@@ -48,6 +52,32 @@ def _selector(namespace: str, deployment: Optional[str]) -> str:
     if deployment:
         selector += f', pod=~"{deployment}-.*"'
     return selector
+
+
+def split_userinfo(url: str) -> tuple[str, Optional[tuple[str, str]]]:
+    """Split ``user:password@`` off *url*: (URL without it, basic-auth pair or None)."""
+    match = _USERINFO_RE.match(url)
+    if not match:
+        return url, None
+    username, _, password = match.group(2).partition(":")
+    return (match.group(1) or "") + url[match.end():], (unquote(username), unquote(password))
+
+
+def _error_ratio_queries(selector: str, rate_range: str) -> list[str]:
+    queries: list[str] = []
+    for counter in ("http_requests_total", "requests_total"):
+        total = f"sum by (pod) (rate({counter}{{{selector}}}[{rate_range}]))"
+        errors = f'sum by (pod) (rate({counter}{{status=~"5..",{selector}}}[{rate_range}]))'
+        # A pod that never returned a 5xx has no error series; "or 0 * total" makes it 0.
+        queries.append(f"({errors} or 0 * {total}) / {total}")
+    return queries
+
+
+def _latency_queries(quantile: str, selector: str, rate_range: str) -> list[str]:
+    return [
+        f"histogram_quantile({quantile}, sum by (le, pod) (rate({bucket}{{{selector}}}[{rate_range}])))"
+        for bucket in ("http_request_duration_seconds_bucket", "request_duration_seconds_bucket")
+    ]
 
 
 def _workload_name(metric: dict[str, str], deployment: Optional[str]) -> str:
@@ -86,12 +116,18 @@ class PrometheusCollector(BaseCollector):
         self._base_url: Optional[str] = None
         self.tried_urls: list[str] = []
         self.unavailable_reason: Optional[str] = None
+        self.notes: list[str] = []
+        url = self._settings.prometheus_url
+        # Credentials travel as basic auth so that no URL we report or log contains them.
+        self._configured_url, self._auth = split_userinfo(url) if url else (None, None)
 
     @property
     def configured_url(self) -> Optional[str]:
         """The operator's Prometheus URL; when set, no other address is tried."""
-        url = self._settings.prometheus_url
-        return url.rstrip("/") if url else None
+        return self._configured_url.rstrip("/") if self._configured_url else None
+
+    def _auth_kwargs(self) -> dict[str, tuple[str, str]]:
+        return {"auth": self._auth} if self._auth else {}
 
     def is_available(self) -> bool:
         """Check if Prometheus is reachable. Cache the URL, or record why it is not."""
@@ -102,7 +138,10 @@ class PrometheusCollector(BaseCollector):
 
         for url in self.tried_urls:
             try:
-                r = httpx.get(f"{url}/api/v1/query", params={"query": "up"}, timeout=timeout)
+                r = httpx.get(
+                    f"{url}/api/v1/query", params={"query": "up"}, timeout=timeout,
+                    **self._auth_kwargs(),
+                )
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 continue
@@ -130,6 +169,7 @@ class PrometheusCollector(BaseCollector):
                 raise PrometheusQueryError(self.unavailable_reason)
             return []
 
+        self.notes = []
         ranged = since_ts is not None and until_ts is not None
         if since_ts is not None and until_ts is not None:
             range_start, range_end = since_ts, until_ts
@@ -174,7 +214,10 @@ class PrometheusCollector(BaseCollector):
         url = f"{self._base_url}{path}"
         promql = params["query"]
         try:
-            response = httpx.get(url, params=params, timeout=self._settings.prometheus_timeout_s)
+            response = httpx.get(
+                url, params=params, timeout=self._settings.prometheus_timeout_s,
+                **self._auth_kwargs(),
+            )
         except httpx.HTTPError as exc:
             raise PrometheusQueryError(
                 f"Prometheus request failed: url={url} query={promql!r} error={exc}"
@@ -259,16 +302,13 @@ class PrometheusCollector(BaseCollector):
         self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, floor: float
     ) -> list[Signal]:
         """HTTP 5xx ratio per pod, if application request counters exist."""
-        selector = _selector(namespace, deployment)
-        queries: list[str] = []
-        for counter in ("http_requests_total", "requests_total"):
-            total = f"sum by (pod) (rate({counter}{{{selector}}}[{rate_range}]))"
-            errors = f'sum by (pod) (rate({counter}{{status=~"5..",{selector}}}[{rate_range}]))'
-            # A pod that never returned a 5xx has no error series; "or 0 * total" makes it 0.
-            queries.append(f"({errors} or 0 * {total}) / {total}")
+        queries = _error_ratio_queries(_selector(namespace, deployment), rate_range)
         signals: list[Signal] = []
+        scoped_series = False
         for promql in queries:
-            for metric, ts, value in fetch(promql):
+            points = fetch(promql)
+            scoped_series = scoped_series or bool(points)
+            for metric, ts, value in points:
                 if value < floor:
                     continue
                 severity = (
@@ -291,6 +331,11 @@ class PrometheusCollector(BaseCollector):
                 ))
             if signals:
                 break
+        if deployment and not scoped_series:
+            self._note_missing_pod_label(
+                "error rate", deployment,
+                _error_ratio_queries(_selector(namespace, None), rate_range), fetch,
+            )
         return signals
 
     def _collect_latency(
@@ -299,15 +344,14 @@ class PrometheusCollector(BaseCollector):
         """p95/p99 latency from request duration histograms, if they exist."""
         selector = _selector(namespace, deployment)
         signals: list[Signal] = []
+        scoped_series = False
         for quantile, kind in (("0.95", SignalKind.LATENCY_P95), ("0.99", SignalKind.LATENCY_P99)):
             label = "95" if quantile == "0.95" else "99"
-            for bucket in ("http_request_duration_seconds_bucket", "request_duration_seconds_bucket"):
-                promql = (
-                    f"histogram_quantile({quantile}, sum by (le, pod) "
-                    f"(rate({bucket}{{{selector}}}[{rate_range}])))"
-                )
+            for promql in _latency_queries(quantile, selector, rate_range):
                 found: list[Signal] = []
-                for metric, ts, value in fetch(promql):
+                points = fetch(promql)
+                scoped_series = scoped_series or bool(points)
+                for metric, ts, value in points:
                     if value <= 0 and not ranged:
                         continue
                     severity = Severity.HIGH if value > 1.0 else Severity.MEDIUM if value > 0.5 else Severity.INFO
@@ -326,4 +370,19 @@ class PrometheusCollector(BaseCollector):
                 if found:
                     signals.extend(found)
                     break
+        if deployment and not scoped_series:
+            self._note_missing_pod_label(
+                "latency", deployment,
+                _latency_queries("0.95", _selector(namespace, None), rate_range), fetch,
+            )
         return signals
+
+    def _note_missing_pod_label(
+        self, family: str, deployment: str, namespace_queries: list[str], fetch: Fetch
+    ) -> None:
+        """Note when the namespace has these metrics but they carry no ``pod`` label."""
+        if any("pod" not in metric for q in namespace_queries for metric, _, _ in fetch(q)):
+            self.notes.append(
+                f"{family} metrics have no 'pod' label, so they cannot be scoped to deployment "
+                f"'{deployment}' and were left out"
+            )

@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from signalpilot.collectors.logs import LogsCollector, redact_secrets
 from signalpilot.models import Severity, SignalKind, SignalSource
 
@@ -66,6 +68,28 @@ class TestRedactSecrets:
         assert "hunter2secret" not in redacted
         assert "abcdefghijklmn" not in redacted
         assert redacted.count("[REDACTED]") >= 2
+
+    @pytest.mark.parametrize(
+        ("raw", "leak"),
+        [
+            ("password=abc,defghij", "defghij"),
+            ("password=p@ss'word123", "word123"),
+            ('{"password": "correct horse battery staple"}', "horse battery staple"),
+            ('{\\"password\\":\\"hunter2hunter2\\"}', "hunter2hunter2"),
+            ("{'pwd': 'abc&defgh'}", "defgh"),
+            ('"x-api-key":"sk-live-0123456789"', "sk-live-0123456789"),
+            ("access_key=AKIAABCDEFGH", "AKIAABCDEFGH"),
+            ("passwd hunter2secret", "hunter2secret"),
+        ],
+    )
+    def test_quoted_and_punctuated_values_are_redacted(self, raw: str, leak: str):
+        redacted = redact_secrets(raw)
+        assert leak not in redacted
+        assert "[REDACTED]" in redacted
+
+    def test_redaction_keeps_the_rest_of_a_json_line(self):
+        raw = '{"password": "hunter2hunter2", "user": "bob"}'
+        assert redact_secrets(raw) == '{"password": [REDACTED], "user": "bob"}'
 
     def test_authorization_header_key_preserved(self):
         raw = "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig"

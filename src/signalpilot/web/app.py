@@ -27,6 +27,7 @@ import asyncio
 import html as html_lib
 import json
 import logging
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -39,13 +40,15 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from signalpilot import __version__
 
 if TYPE_CHECKING:
     from signalpilot.analysis.loadtest import LoadTestManager
     from signalpilot.analysis.options import AnalysisOptions
+    from signalpilot.config import Settings
     from signalpilot.models import Analysis
 
 logger = logging.getLogger(__name__)
@@ -164,16 +167,26 @@ class LocalOnlyMiddleware:
                 "open the dashboard and start it from there",
             )
             return
-        await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_frame_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), *_FRAME_POLICY]}
+            await send(message)
+
+        await self.app(scope, receive, send_with_frame_policy)
 
     @staticmethod
     def _safe_navigation(scope: Scope, headers: dict[str, str]) -> bool:
-        """A link from another site may open the dashboard or a report; nothing else."""
+        """A link from another site may open the dashboard or a report in a tab; nothing else."""
         path = scope.get("path", "")
         return (
             scope["type"] == "http"
             and scope.get("method") == "GET"
             and headers.get("sec-fetch-mode", "").lower() == "navigate"
+            and headers.get("sec-fetch-dest", "").lower() == "document"
             and (path == "/" or (path.startswith("/analyze/result/") and path.count("/") == 3))
         )
 
@@ -193,6 +206,12 @@ class LocalOnlyMiddleware:
             return
         await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
 
+
+# No other site may frame the dashboard (clickjacking of Analyze and Settings).
+_FRAME_POLICY = [
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+]
 
 _MAX_LOADTEST_BODY = 64 * 1024
 
@@ -220,6 +239,30 @@ async def _loadtest_body(request: Request, *, required: bool) -> object:
         raise HTTPException(400, f"Request body is not valid JSON: {exc}") from exc
 
 
+def sampled_kube_context(settings: "Settings") -> Optional[str]:
+    """The kubeconfig context the collectors use; None in-cluster or when unknown.
+
+    Same order as the collectors: a configured kubeconfig file, then in-cluster, then the
+    default kubeconfig.
+    """
+    from kubernetes import config as kube_config
+    from kubernetes.config import incluster_config
+
+    if not settings.kubeconfig and (
+        os.environ.get(incluster_config.SERVICE_HOST_ENV_NAME)
+        and os.environ.get(incluster_config.SERVICE_PORT_ENV_NAME)
+        and os.path.exists(incluster_config.SERVICE_TOKEN_FILENAME)
+    ):
+        return None
+    if settings.kube_context:
+        return settings.kube_context
+    try:
+        _contexts, active = kube_config.list_kube_config_contexts(config_file=settings.kubeconfig)
+    except Exception:
+        return None
+    return active.get("name") if active else None
+
+
 def _default_loadtest_manager() -> "LoadTestManager":
     from signalpilot.analysis.loadtest import ClusterSampler, LoadTestManager
     from signalpilot.config import get_settings
@@ -240,25 +283,13 @@ def _default_loadtest_manager() -> "LoadTestManager":
         _report_cache.pop(analysis.id, None)
         return analysis
 
-    def active_context() -> Optional[str]:
-        """The kubeconfig context that is sampled; None in-cluster or when unknown."""
-        if settings.kube_context:
-            return settings.kube_context
-        from kubernetes import config as kube_config
-
-        try:
-            _contexts, active = kube_config.list_kube_config_contexts(config_file=settings.kubeconfig)
-        except Exception:
-            return None
-        return active.get("name") if active else None
-
     return LoadTestManager(
         sampler_factory=sampler_factory,
         analyse=analyse,
         interval_s=settings.loadtest_sample_interval_s,
         max_log_bytes=settings.max_total_log_bytes,
         max_active=settings.loadtest_max_active_runs,
-        active_context=active_context,
+        active_context=lambda: sampled_kube_context(settings),
     )
 
 
@@ -1679,7 +1710,7 @@ def create_app(
     @web_app.post("/api/loadtest/runs")
     async def loadtest_start(request: Request) -> JSONResponse:
         context = await _loadtest_body(request, required=True)
-        run, _created = manager.start(context)
+        run, _created = await run_in_threadpool(manager.start, context)
         # 201 also when the run was already announced: starting is idempotent (protocols §3).
         return JSONResponse({"run_id": run.run_id}, status_code=201)
 

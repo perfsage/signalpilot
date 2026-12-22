@@ -35,9 +35,13 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization:\s*\w+\s+)[^\s\r\n]+"
 )
 _SECRET_KV_RE = re.compile(
-    # key=value, key: value and JSON / quoted forms ("password": "...")
-    r"(?i)([\"']?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)[\"']?)"
-    r"(\s*[=:]\s*[\"']?|\s+)[^\s\"'&,}\r\n]{6,}"
+    # key=value, key: value and JSON / quoted forms ("password": "...", escaped \"password\":\"...\")
+    r"(?i)((?:\\?[\"'])?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)(?:\\?[\"'])?)"
+    r"(\s*[=:]\s*|\s+)"
+    r"(?:\\\"(?:[^\"\\\r\n]|\\[^\"\r\n])*\\\""  # \"value\" inside escaped JSON
+    r"|\"(?:[^\"\\\r\n]|\\.)*\""  # "value"
+    r"|'[^'\r\n]*'"  # 'value'
+    r"|[^\s&\r\n]{6,})"  # bare value of at least 6 characters
 )
 
 

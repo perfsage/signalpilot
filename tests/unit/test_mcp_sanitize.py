@@ -48,6 +48,10 @@ def test_invisible_tag_characters_are_removed() -> None:
     assert clean_text(f"ok{hidden}") == "ok"
 
 
+def test_variation_selectors_are_removed() -> None:
+    assert clean_text("o\ufe0fk\U000e0100\U000e01ef") == "ok"
+
+
 def test_long_text_is_truncated_with_a_marker() -> None:
     cleaned = clean_text("x" * (MAX_STRING_CHARS + 500))
     assert len(cleaned) < MAX_STRING_CHARS + 60

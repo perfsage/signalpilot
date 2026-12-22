@@ -14,7 +14,7 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 ### Security
 
-- The web server answers only to the host names in `web_allowed_hosts` (`127.0.0.1`, `localhost`, `::1` by default; add more with `--allow-host`), which stops DNS rebinding, and refuses requests started by another site (`Origin` or `Sec-Fetch-Site`); a link from elsewhere may still open the dashboard or a report. Earlier versions had neither check. If you reach the dashboard through another name, start it with `--allow-host <name>`.
+- The web server answers only to the host names in `web_allowed_hosts` (`127.0.0.1`, `localhost`, `::1` by default; add more with `--allow-host`), which stops DNS rebinding, and refuses requests started by another site (`Origin` or `Sec-Fetch-Site`); a link from elsewhere may still open the dashboard or a report in a tab. Pages send `X-Frame-Options: DENY` and `frame-ancestors 'none'`. Earlier versions had neither check. If you reach the dashboard through another name, start it with `--allow-host <name>`.
 
 ### Changed
 

@@ -13,9 +13,9 @@ from fastapi.testclient import TestClient
 
 from signalpilot.analysis.loadtest import LoadTestManager, SampleBatch
 from signalpilot.analysis.options import AnalysisOptions
-from signalpilot.config import get_settings
+from signalpilot.config import Settings, get_settings
 from signalpilot.models import Analysis
-from signalpilot.web.app import create_app
+from signalpilot.web.app import create_app, sampled_kube_context
 
 LOCAL = "http://127.0.0.1:8080"
 
@@ -169,6 +169,18 @@ def test_non_json_and_oversized_bodies_are_rejected(client: TestClient) -> None:
     )
     assert declared.status_code == 413
 
+    def chunks():
+        yield b'{"tags": "'
+        for _ in range(100):
+            yield b"y" * 1024
+        yield b'"}'
+
+    streamed = client.post(
+        "/api/loadtest/runs", content=chunks(), headers={"Content-Type": "application/json"}
+    )
+    assert streamed.status_code == 413
+    assert "over the 65536-byte limit" in streamed.json()["detail"]
+
 
 def test_unknown_run_is_404(client: TestClient) -> None:
     assert client.get("/api/loadtest/runs/nope").status_code == 404
@@ -227,9 +239,19 @@ class TestLocalOnly:
         assert "Sec-Fetch-Site" in response.json()["detail"]
 
     def test_links_from_other_sites_may_open_the_dashboard(self, plain: TestClient) -> None:
-        headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}
+        headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
         assert plain.get("/", headers=headers).status_code == 200
         assert plain.get("/analyze/result/nope", headers=headers).status_code == 404
+
+    @pytest.mark.parametrize("dest", ["iframe", "frame", "embed", "object", ""])
+    def test_other_sites_cannot_frame_the_dashboard(self, plain: TestClient, dest: str) -> None:
+        headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": dest}
+        assert plain.get("/", headers=headers).status_code == 403
+
+    def test_pages_forbid_framing(self, plain: TestClient) -> None:
+        response = plain.get("/")
+        assert response.headers["X-Frame-Options"] == "DENY"
+        assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
 
     def test_same_origin_requests_are_served(self, plain: TestClient) -> None:
         response = plain.get("/api/loadtest/runs/x", headers={"Origin": LOCAL})
@@ -242,6 +264,57 @@ class TestLocalOnly:
         assert client.get("/api/loadtest/runs/x").status_code == 404
         assert client.get("/api/loadtest/runs/x", headers={"Host": "localhost"}).status_code == 400
         get_settings.cache_clear()
+
+
+class TestSampledContext:
+    KUBECONFIG = """apiVersion: v1
+kind: Config
+current-context: lab
+contexts:
+- name: lab
+  context: {cluster: c, user: u}
+- name: prod
+  context: {cluster: c, user: u}
+clusters:
+- name: c
+  cluster: {server: "https://127.0.0.1:6443"}
+users:
+- name: u
+  user: {token: t}
+"""
+
+    @pytest.fixture
+    def kubeconfig(self, tmp_path: Path) -> str:
+        path = tmp_path / "config"
+        path.write_text(self.KUBECONFIG)
+        return str(path)
+
+    @pytest.fixture
+    def in_cluster(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from kubernetes.config import incluster_config
+
+        token = tmp_path / "token"
+        token.write_text("t")
+        monkeypatch.setenv(incluster_config.SERVICE_HOST_ENV_NAME, "10.0.0.1")
+        monkeypatch.setenv(incluster_config.SERVICE_PORT_ENV_NAME, "443")
+        monkeypatch.setattr(incluster_config, "SERVICE_TOKEN_FILENAME", str(token))
+
+    def test_current_context_of_the_configured_kubeconfig(self, kubeconfig: str) -> None:
+        assert sampled_kube_context(Settings(kubeconfig=kubeconfig)) == "lab"
+
+    def test_configured_context_wins(self, kubeconfig: str) -> None:
+        assert sampled_kube_context(Settings(kubeconfig=kubeconfig, kube_context="prod")) == "prod"
+
+    def test_kubeconfig_file_wins_over_in_cluster(self, kubeconfig: str, in_cluster: None) -> None:
+        assert sampled_kube_context(Settings(kubeconfig=kubeconfig)) == "lab"
+
+    def test_in_cluster_has_no_context(self, in_cluster: None, kubeconfig: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("KUBECONFIG", kubeconfig)
+        assert sampled_kube_context(Settings(kube_context="prod")) is None
+
+    def test_unknown_without_a_kubeconfig(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "missing"))
+        assert sampled_kube_context(Settings()) is None
 
 
 def test_allowed_hosts_setting_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:

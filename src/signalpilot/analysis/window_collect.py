@@ -211,13 +211,17 @@ def merge_samples(
         rca.append(logs._signal_for_log(pod_name, namespace, container_name, text, window.end))
 
     notes = [f"{samples.samples} sample(s) every {samples.interval_s:g}s during the run"]
+    late_by = (samples.first_sample - window.start).total_seconds() if samples.first_sample else 0.0
+    began_late = late_by > samples.interval_s
+    if began_late:
+        notes.append(f"sampling began {late_by:.0f}s after the window start")
     if pods_only_sampled:
         notes.append(f"{len(pods_only_sampled)} pod(s) seen only while sampling")
     if extra_logs:
         notes.append(f"logs of {len(extra_logs)} container(s) that were gone at the end")
     notes.extend(samples.failures)
     status: Literal["ok", "partial", "failed"] = (
-        "failed" if samples.samples == 0 else "partial" if samples.failures else "ok"
+        "failed" if samples.samples == 0 else "partial" if samples.failures or began_late else "ok"
     )
     extra_text = "\n".join(extra_logs)
     return replace(

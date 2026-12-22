@@ -94,6 +94,12 @@ class TestRunContext:
             (context(sut={}), "sut.k8s.namespace"),
             (context(sut={"k8s": {"namespace": "Shop!"}}), "sut.k8s.namespace"),
             (context(sut={"k8s": {"namespace": "shop", "workloads": "checkout"}}), "sut.k8s.workloads"),
+            (context(schema="perfsage.run-context/1.0\n"), "schema"),
+            (context(sut={"k8s": {"namespace": "shop\n"}}), "sut.k8s.namespace"),
+            (context(sut={"k8s": {"namespace": "shop", "workloads": ["api\n"]}}), "sut.k8s.workloads"),
+            (context(window={"start": "2026-12-22T14:00:00Z\n"}), "window.start"),
+            (context(run_id="."), "run_id"),
+            (context(run_id=".."), "run_id"),
             (context(window={"end": "2026-12-22T14:00:00Z"}), "window"),
             (context(window={"start": "2026-12-22T14:00:00"}), "window.start"),
             (context(window={"start": "2026-02-30T14:00:00Z"}), "window.start"),
@@ -113,6 +119,9 @@ class TestRunContext:
         with pytest.raises(LoadTestError, match="run_id") as info:
             parse_run_context(context(run_id="ci/repo#12"))
         assert info.value.status_code == 422
+
+    def test_empty_context_means_no_context(self) -> None:
+        assert parse_run_context(context(sut={"k8s": {"namespace": "shop", "context": ""}})).context is None
 
     def test_workload_names_may_contain_dots(self) -> None:
         assert parse_run_context(context(sut={"k8s": {"namespace": "shop", "workloads": ["api.v2"]}})).deployment == "api.v2"
@@ -159,6 +168,42 @@ class TestAccumulator:
         ]}
         assert evidence.samples == 2
         assert evidence.failures == ["metrics_server: timeout"]
+
+    def test_readings_after_the_cutoff_do_not_replace_those_before_it(self) -> None:
+        acc = SampleAccumulator(interval_s=5, max_log_bytes=1_000)
+        before, after = NOW - timedelta(minutes=5), NOW + timedelta(minutes=20)
+        acc.add(SampleBatch(signals=[
+            sig(SignalKind.OOM_KILLED, "api-x", ts=before),
+            sig(SignalKind.CPU_USAGE, "api-y", source=SignalSource.METRICS_SERVER, value=3.0, ts=before),
+        ], logs={}, failures=[]), read_at=before)
+        acc.add(SampleBatch(signals=[
+            sig(SignalKind.OOM_KILLED, "api-x", ts=after, message="still OOMKilled"),
+            sig(SignalKind.CPU_USAGE, "api-y", source=SignalSource.METRICS_SERVER, value=4.0, ts=after),
+        ], logs={}, failures=[]), read_at=after)
+
+        cut = acc.evidence(cutoff=NOW)
+        assert {(s.kind, s.target.name, s.value, s.ts) for s in cut.signals} == {
+            (SignalKind.OOM_KILLED, "api-x", None, before),
+            (SignalKind.CPU_USAGE, "api-y", 3.0, before),
+        }
+        assert cut.samples == 1 and cut.first_sample == before
+        whole = acc.evidence()
+        assert {(s.kind, s.value, s.ts) for s in whole.signals} == {
+            (SignalKind.OOM_KILLED, None, after), (SignalKind.CPU_USAGE, 4.0, after),
+        }
+        assert whole.samples == 2
+
+    def test_sampling_covers_the_window_only_if_it_began_before_the_end(self) -> None:
+        empty = SampledEvidence(signals=[], logs={}, samples=0, interval_s=10, failures=[])
+        assert not empty.covers(WINDOW)
+        late = SampledEvidence(
+            signals=[], logs={}, samples=3, interval_s=10, failures=[], first_sample=NOW + timedelta(minutes=1)
+        )
+        assert not late.covers(WINDOW)
+        on_time = SampledEvidence(
+            signals=[], logs={}, samples=3, interval_s=10, failures=[], first_sample=NOW - timedelta(minutes=9)
+        )
+        assert on_time.covers(WINDOW)
 
     def test_log_budget_is_reported_when_reached(self) -> None:
         acc = SampleAccumulator(interval_s=5, max_log_bytes=40)
@@ -365,20 +410,43 @@ class TestManager:
         wait_for(lambda: mgr.get(run.run_id).state == "failed")
         assert mgr.get(run.run_id).error == "Error loading kubeconfig: no such file"
 
-    def test_sampler_that_cannot_start_does_not_block_the_analysis(self) -> None:
+    def test_sampler_that_cannot_start_fails_the_run_and_frees_its_slot(self) -> None:
         clock, analyse = Clock(), Recorder()
 
         def broken(ns: str, dep: Optional[str]) -> FakeSampler:
             raise RuntimeError("no kubeconfig")
 
-        mgr = LoadTestManager(sampler_factory=broken, analyse=analyse, interval_s=0.01, now=clock)
+        mgr = LoadTestManager(
+            sampler_factory=broken, analyse=analyse, interval_s=0.01, now=clock, max_active=1
+        )
         run, _ = mgr.start(context())
-        clock.now = NOW + timedelta(minutes=1)
-        mgr.end(run.run_id, None)
+        wait_for(lambda: mgr.get(run.run_id).state == "failed")
+        assert mgr.get(run.run_id).error == "sampling could not start: no kubeconfig"
+        assert mgr.end(run.run_id, None).state == "failed"
+        assert not analyse.options
+        assert mgr.start(context(run_id="second"))[1]
+
+    def test_an_earlier_explicit_end_uses_only_readings_up_to_it(self) -> None:
+        clock, analyse = Clock(), Recorder()
+        reads: list[datetime] = []
+
+        class TimedSampler(FakeSampler):
+            def sample(self, since_seconds: int) -> SampleBatch:
+                reads.append(clock.now)
+                return super().sample(since_seconds)
+
+        sampler = TimedSampler()
+        mgr = manager(sampler, analyse, clock)
+        run, _ = mgr.start(context())
+        wait_for(lambda: sampler.calls >= 2)
+        clock.now = NOW + timedelta(minutes=30)
+        wait_for(lambda: reads[-1] == clock.now)
+        mgr.end(run.run_id, {"end": "2026-12-22T18:01:00Z"})
         assert analyse.done.wait(5)
         samples = analyse.options[0].samples
-        assert samples is not None and samples.samples == 0
-        assert samples.failures == ["sampling could not start: no kubeconfig"]
+        assert samples is not None
+        assert samples.samples == sum(1 for r in reads if r <= NOW + timedelta(minutes=1, seconds=0.01))
+        assert samples.first_sample == NOW
 
 
 WINDOW = TimeWindow(NOW - timedelta(minutes=10), NOW)
@@ -459,6 +527,15 @@ class TestMergeSamples:
         )
         merged = merge_samples(collection(), samples, WINDOW, "shop")
         assert all(s.target.name != "api-late" for s in merged.rca_signals)
+
+    def test_sampling_that_began_after_the_window_start_is_partial(self) -> None:
+        samples = SampledEvidence(
+            signals=[], logs={}, samples=5, interval_s=10, failures=[],
+            first_sample=WINDOW.start + timedelta(minutes=4),
+        )
+        loadtest = merge_samples(collection(), samples, WINDOW, "shop").coverage[-1]
+        assert loadtest.status == "partial"
+        assert "sampling began 240s after the window start" in loadtest.detail
 
     def test_no_samples_is_failed_coverage(self) -> None:
         samples = SampledEvidence(

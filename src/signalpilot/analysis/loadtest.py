@@ -15,7 +15,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional, Protocol
 
 from signalpilot.analysis.window import FUTURE_TOLERANCE, MAX_WINDOW, TimeWindow
@@ -23,13 +23,14 @@ from signalpilot.models import Analysis, Signal, SignalKind, SignalSource
 
 logger = logging.getLogger(__name__)
 
-RUN_CONTEXT_SCHEMA_RE = re.compile(r"^perfsage\.run-context/1\.(0|[1-9][0-9]*)$")
-_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+# \Z, not $: "$" also matches before a trailing newline.
+RUN_CONTEXT_SCHEMA_RE = re.compile(r"^perfsage\.run-context/1\.(0|[1-9][0-9]*)\Z")
+_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
 # DNS-1123 subdomain: Deployment and other workload names may contain dots.
-_WORKLOAD_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+_WORKLOAD_RE = re.compile(r"^(?=.{1,253}\Z)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z")
 _RFC3339_RE = re.compile(
     r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:"
-    r"([0-5][0-9]|60)(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+    r"([0-5][0-9]|60)(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])\Z"
 )
 MAX_RUN_ID_LENGTH = 200
 # Signals of these kinds are levels; the run's peak is what matters.
@@ -72,6 +73,15 @@ class SampledEvidence:
     samples: int
     interval_s: float
     failures: list[str]
+    first_sample: Optional[datetime] = None
+
+    def covers(self, window: TimeWindow) -> bool:
+        """True when sampling began before the window ended (late readings say nothing about it)."""
+        return (
+            self.samples > 0
+            and self.first_sample is not None
+            and self.first_sample <= window.end + timedelta(seconds=self.interval_s)
+        )
 
 
 def _state_key(signal: Signal) -> tuple[str, str, str, str, str]:
@@ -87,28 +97,39 @@ def event_key(signal: Signal) -> tuple[str, str, str, str]:
     return (signal.target.kind, signal.target.name, signal.labels.get("first_seen", ""), message)
 
 
+_Reading = tuple[datetime, Signal]
+
+
 class SampleAccumulator:
-    """Thread-safe store of samples, bounded in signals and log bytes."""
+    """Thread-safe store of samples, bounded in signals and log bytes.
+
+    Each reading keeps the time it was taken, so the evidence for a run that ended earlier
+    than sampling stopped (an explicit end) uses only what was read up to that end: states
+    are kept where they change, levels where they reach a new peak.
+    """
 
     def __init__(self, interval_s: float, max_log_bytes: int) -> None:
         self._lock = threading.Lock()
         self._interval_s = interval_s
         self._max_log_bytes = max_log_bytes
         self._log_bytes = 0
-        self._samples = 0
-        self._peaks: dict[tuple[str, str, str, str, str], Signal] = {}
-        self._latest: dict[tuple[str, str, str, str, str], Signal] = {}
+        self._reads: list[datetime] = []
+        self._stored = 0
+        self._peaks: dict[tuple[str, str, str, str, str], list[_Reading]] = {}
+        self._states: dict[tuple[str, str, str, str, str], list[_Reading]] = {}
         self._events: dict[tuple[str, str, str, str], Signal] = {}
         self._logs: dict[str, dict[str, None]] = {}
         self._failures: list[str] = []
         self._dropped_logs = False
         self._dropped_signals = False
 
-    def add(self, batch: SampleBatch) -> None:
+    def add(self, batch: SampleBatch, read_at: Optional[datetime] = None) -> None:
+        """Store one reading; *read_at* is when it was taken (now when not given)."""
+        at = read_at or _utcnow()
         with self._lock:
-            self._samples += 1
+            self._reads.append(at)
             for signal in batch.signals:
-                self._add_signal(signal)
+                self._add_signal(signal, at)
             for key, lines in batch.logs.items():
                 seen = self._logs.setdefault(key, {})
                 for line in lines:
@@ -129,42 +150,56 @@ class SampleAccumulator:
             if failure not in self._failures and len(self._failures) < 20:
                 self._failures.append(failure)
 
-    def _add_signal(self, signal: Signal) -> None:
-        stored = len(self._peaks) + len(self._latest) + len(self._events)
+    def _add_signal(self, signal: Signal, at: datetime) -> None:
         if signal.source == SignalSource.EVENTS:
             key = event_key(signal)
-            if key not in self._events and stored >= MAX_SAMPLED_SIGNALS:
-                self._dropped_signals = True
-                return
             known = self._events.get(key)
+            if known is None:
+                if self._stored >= MAX_SAMPLED_SIGNALS:
+                    self._dropped_signals = True
+                    return
+                self._stored += 1
             if known is None or signal.labels.get("last_seen", "") >= known.labels.get("last_seen", ""):
                 self._events[key] = signal
             return
         key = _state_key(signal)
-        table = self._peaks if signal.kind in PEAK_KINDS and signal.value is not None else self._latest
-        if key not in table and stored >= MAX_SAMPLED_SIGNALS:
+        peak = signal.kind in PEAK_KINDS and signal.value is not None
+        history = (self._peaks if peak else self._states).get(key)
+        if history:
+            last = history[-1][1]
+            if peak and (signal.value or 0.0) <= (last.value or 0.0):
+                return
+            if not peak and (signal.value, signal.severity, signal.message) == (
+                last.value, last.severity, last.message
+            ):
+                return
+        if self._stored >= MAX_SAMPLED_SIGNALS:
             self._dropped_signals = True
             return
-        known = table.get(key)
-        if table is self._peaks:
-            if known is None or (signal.value or 0.0) > (known.value or 0.0):
-                table[key] = signal
-        elif known is None or signal.ts >= known.ts:
-            table[key] = signal
+        self._stored += 1
+        (self._peaks if peak else self._states).setdefault(key, []).append((at, signal))
 
-    def evidence(self) -> SampledEvidence:
+    def evidence(self, cutoff: Optional[datetime] = None) -> SampledEvidence:
+        """What was read up to *cutoff* (everything when None): the last state, the highest level."""
         with self._lock:
             failures = list(self._failures)
             if self._dropped_logs:
                 failures.append(f"sampled logs reached the {self._max_log_bytes}-byte limit")
             if self._dropped_signals:
                 failures.append(f"sampled signals reached the {MAX_SAMPLED_SIGNALS}-signal limit")
+            reads = [at for at in self._reads if cutoff is None or at <= cutoff]
+            signals: list[Signal] = []
+            for history in (*self._states.values(), *self._peaks.values()):
+                kept = [signal for at, signal in history if cutoff is None or at <= cutoff]
+                if kept:
+                    signals.append(kept[-1])
             return SampledEvidence(
-                signals=[*self._latest.values(), *self._peaks.values(), *self._events.values()],
+                signals=[*signals, *self._events.values()],
                 logs={key: list(lines) for key, lines in self._logs.items()},
-                samples=self._samples,
+                samples=len(reads),
                 interval_s=self._interval_s,
                 failures=failures,
+                first_sample=min(reads) if reads else None,
             )
 
 
@@ -257,9 +292,10 @@ def parse_run_context(payload: object) -> RunRequest:
         raise _field_error(
             "run_id", run_id, f"must be at most {MAX_RUN_ID_LENGTH} printable characters"
         )
-    if "/" in run_id:
+    if "/" in run_id or run_id in (".", ".."):
         raise _field_error(
-            "run_id", run_id, "must not contain '/': the run is addressed as /api/loadtest/runs/{run_id}"
+            "run_id", run_id,
+            "must not contain '/' or be '.' or '..': the run is addressed as /api/loadtest/runs/{run_id}",
         )
     project = payload.get("project")
     if not isinstance(project, str) or not project:
@@ -277,8 +313,8 @@ def parse_run_context(payload: object) -> RunRequest:
     ):
         raise _field_error("sut.k8s.workloads", workloads, "must be a list of workload names")
     kube_context = k8s.get("context") if isinstance(k8s, dict) else None
-    if kube_context is not None and (not isinstance(kube_context, str) or not kube_context):
-        raise _field_error("sut.k8s.context", kube_context, "must be a non-empty string")
+    if kube_context is not None and not isinstance(kube_context, str):
+        raise _field_error("sut.k8s.context", kube_context, "must be a string")
     window = payload.get("window")
     start = end = None
     if window is not None:
@@ -296,7 +332,7 @@ def parse_run_context(payload: object) -> RunRequest:
         deployment=workloads[0] if len(workloads) == 1 else None,
         start=start,
         end=end,
-        context=kube_context,
+        context=kube_context or None,
     )
 
 
@@ -476,37 +512,39 @@ class LoadTestManager:
         try:
             sampler = self._sampler_factory(run.namespace, run.deployment)
         except Exception as exc:
-            run.accumulator.add_failure(f"sampling could not start: {exc}")
-            logger.warning("Load-test run %s: sampling could not start: %s", run.run_id, exc)
+            self._fail(run, f"sampling could not start: {exc}")
             return
         since_seconds = math.ceil(self._interval_s * 2) + 5
         deadline = run.start + MAX_WINDOW
         while True:
             try:
-                run.accumulator.add(sampler.sample(since_seconds))
+                read_at = self._now()
+                run.accumulator.add(sampler.sample(since_seconds), read_at)
             except Exception as exc:
                 run.accumulator.add_failure(f"sample failed: {exc}")
                 logger.warning("Load-test run %s: sample failed: %s", run.run_id, exc)
             if self._now() >= deadline:
-                self._abandon(run)
+                # A run not ended within the longest analysable window fails and frees its slot.
+                self._fail(
+                    run,
+                    f"the run was not ended within {MAX_WINDOW}; analyse the part you need with "
+                    "signalpilot analyze --window",
+                )
                 return
             if run.stop.wait(self._interval_s):
                 return
 
-    def _abandon(self, run: LoadTestRun) -> None:
-        """A run not ended within the longest analysable window fails and frees its slot."""
+    def _fail(self, run: LoadTestRun, error: str) -> None:
+        """Fail a running run: it stops sampling, drops its samples and frees its slot."""
         with self._lock:
             if run.state != "running":
                 return
             run.state = "failed"
-            run.error = (
-                f"the run was not ended within {MAX_WINDOW}; analyse the part you need with "
-                "signalpilot analyze --window"
-            )
+            run.error = error
             run.accumulator = SampleAccumulator(self._interval_s, 0)
             self._evict_locked()
         run.stop.set()
-        logger.warning("Load-test run %s: %s", run.run_id, run.error)
+        logger.warning("Load-test run %s: %s", run.run_id, error)
 
     def _analyse_run(self, run: LoadTestRun) -> None:
         from signalpilot.analysis.options import AnalysisOptions
@@ -521,7 +559,8 @@ class LoadTestManager:
                 window=TimeWindow(run.start, run.end),
                 run_id=run.run_id,
                 analysis_id=run.analysis_id,
-                samples=run.accumulator.evidence(),
+                # A reading taken up to one interval after the end still shows the state at the end.
+                samples=run.accumulator.evidence(cutoff=run.end + timedelta(seconds=self._interval_s)),
             )
             # Only the status is needed from now on; do not keep the samples of finished runs.
             run.accumulator = SampleAccumulator(self._interval_s, 0)

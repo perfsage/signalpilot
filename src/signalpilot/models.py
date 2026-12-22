@@ -157,6 +157,8 @@ class LogCluster(BaseModel):
     is_new: bool
     sample_lines: list[str] = Field(default_factory=list, max_length=5)
     category: Optional[str] = None
+    # Indented lines among count_after (stack frames, source excerpts). Used by the rules, not exported.
+    continuation_after: int = Field(default=0, exclude=True)
 
 
 class Fix(BaseModel):

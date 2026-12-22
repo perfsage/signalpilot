@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from signalpilot.analysis.logs import cluster_logs
 from signalpilot.models import (
     CommitInfo,
     DeployChange,
@@ -541,7 +542,7 @@ class TestRuleUncomparedErrors:
         assert finding.severity == Severity.MEDIUM
         assert finding.target.name == "api"
         assert "287 error line(s)" in finding.explanation
-        assert "100% of all lines" in finding.explanation
+        assert "100% of log lines" in finding.explanation
         assert [f.kind for f in finding.fixes] == ["info"]
 
     def test_is_high_and_names_the_rollout_when_one_was_found(self):
@@ -750,4 +751,21 @@ def test_stack_traces_do_not_hide_that_every_request_fails(frames):
     clusters = [_errors(100, "ERROR request failed")] + [_errors(1000, frame) for frame in frames]
     finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
     assert finding.severity == Severity.HIGH
-    assert "100% of all lines" in finding.explanation
+    assert "100% of log lines" in finding.explanation
+
+
+def test_python_tracebacks_do_not_hide_that_every_request_fails():
+    frames = "".join(
+        f'  File "/app/layer{n}.py", line {n}, in handle{n}\n    return next_{n}(order)\n           ^^^^^^^^^^^^^\n'
+        for n in range(25)
+    )
+    request = (
+        "ERROR: Exception in ASGI application\nTraceback (most recent call last):\n"
+        f"{frames}ValueError: order is None\n"
+    )
+    # No baseline to compare with, as after a rollout: nothing can be called new.
+    logs = request * 40
+    clusters = cluster_logs("", logs, incomplete_after_logs=logs)
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.HIGH
+    assert "continuation_after" not in clusters[0].model_dump()

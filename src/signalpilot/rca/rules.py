@@ -44,7 +44,8 @@ NOT_AN_ERROR_PATTERN = re.compile(
     r"""|(?i:\blevel"?\s*[=:]\s*"?(info|debug|trace|warn))"""
     r"""|(?i:\berr(or)?"?\s*[=:]\s*"?(nil|null|none|<nil>|false)\b)"""
 )
-# Lines that continue an earlier record (stack traces); they must not dilute the error share.
+# Unindented lines that continue an earlier record (stack traces). With the indented ones,
+# they must not dilute the error share.
 CONTINUATION_PATTERN = re.compile(
     r"""^(at (<\*>|[\w$.]+\S*\()|\.\.\. |Caused by:|Traceback \(|File ["<]|(\w+\.)+\w*(Exception|Error)\b)"""
 )
@@ -580,18 +581,18 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
         if not c.is_new and c.count_before == 0
         and ERROR_PATTERN.search(c.template) and not NOT_AN_ERROR_PATTERN.search(c.template)
     ]
-    total = sum(c.count_after for c in clusters)
+    total = sum(c.count_after - c.continuation_after for c in clusters)
     if total < UNCOMPARED_ERROR_MIN_LINES:
         return []
     clusters.sort(key=lambda c: -c.count_after)
     records = sum(
-        c.count_after for c in ctx.log_clusters
+        c.count_after - c.continuation_after for c in ctx.log_clusters
         if c in clusters or not CONTINUATION_PATTERN.search(c.template)
     )
     share = total / records
 
     explanation = (
-        f"{total} error line(s) ({share:.0%} of all lines) in {len(clusters)} pattern(s) were logged, for example "
+        f"{total} error line(s) ({share:.0%} of log lines) in {len(clusters)} pattern(s) were logged, for example "
         f"'{clusters[0].template[:80]}'. There is no usable baseline for them, so it is unknown "
         "whether they are new. "
     )

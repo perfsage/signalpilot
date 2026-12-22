@@ -79,6 +79,7 @@ def cluster_logs(
 
     after_counts: dict[str, int] = defaultdict(int)
     after_samples: dict[str, list[str]] = defaultdict(list)
+    after_continuations: Counter[str] = Counter()
     unverified = Counter(ln for ln in incomplete_after_logs.splitlines() if ln.strip())
     verified_clusters: set[str] = set()
     for line in after_lines:
@@ -86,6 +87,8 @@ def cluster_logs(
         if result:
             cluster_id = str(result["cluster_id"])
             after_counts[cluster_id] += 1
+            if line[0].isspace():
+                after_continuations[cluster_id] += 1
             if unverified[line] > 0:
                 unverified[line] -= 1
             else:
@@ -119,6 +122,7 @@ def cluster_logs(
                 is_new=is_new,
                 sample_lines=after_samples.get(cid, [])[:5],
                 category=_categorize(template),
+                continuation_after=after_continuations[cid],
             )
         )
 

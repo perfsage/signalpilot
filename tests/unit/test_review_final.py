@@ -15,7 +15,11 @@ from typer.testing import CliRunner
 from signalpilot.analysis.window import TimeWindow
 from signalpilot.cli import app
 from signalpilot.collectors.logs import LogsCollector, WindowLogs
-from signalpilot.collectors.prometheus import PrometheusCollector, split_userinfo
+from signalpilot.collectors.prometheus import (
+    REDACTED_URL,
+    PrometheusCollector,
+    split_userinfo,
+)
 from signalpilot.collectors.registry import CollectorRegistry
 from signalpilot.config import Settings, get_settings
 from signalpilot.models import Analysis, SignalKind, SourceCoverage
@@ -197,11 +201,11 @@ def test_failed_previous_read_makes_the_baseline_incomplete() -> None:
     ("url", "clean", "auth"),
     [
         ("http://prom:9090/p?x=a@b", "http://prom:9090/p?x=a@b", None),
-        ("http://prom:9090/a@b", "http://prom:9090/a@b", None),
+        ("http://prom:9090/a@b", REDACTED_URL, None),
         ("http://u:p@prom:9090/p?x=a@b", "http://prom:9090/p?x=a@b", ("u", "p")),
         ("http://u:s3cr@t@prom:9090", "http://prom:9090", ("u", "s3cr@t")),
         ("u:p@prom:9090", "prom:9090", ("u", "p")),
-        ("http://u:pa/ss@prom:9090", "<unparseable URL redacted>", None),
+        ("http://u:pa/ss@prom:9090", REDACTED_URL, None),
     ],
 )
 def test_split_userinfo_touches_only_the_netloc(

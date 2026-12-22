@@ -153,6 +153,8 @@ The HTML report autoescapes every value (the template's `.j2` suffix previously 
 
 **Credentials.** `user:password@` in the Prometheus URL is sent as basic auth and removed from every URL shown in errors, logs, JSON, HTML, `config show` and the settings API.
 
+An `@` outside the host (usually an unencoded `/`, `?` or `#` in a password) redacts the whole URL, unless the host is a valid `host[:port]`, a `/` path follows and the `@` is only in the query. Such URLs are not requested and cannot be saved with `config set` or the dashboard (environment variables are not validated; they are only redacted). "Clear stored Prometheus credentials" keeps newly typed credentials.
+
 ### 4.4 Known limitations (not addressed in 1.1)
 
 - A `--baseline-window` far from the window makes one range query span both, so the step is derived from the whole span and the window is sampled more coarsely. Two separate range queries would be better.

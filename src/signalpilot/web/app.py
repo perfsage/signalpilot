@@ -1009,7 +1009,11 @@ def create_app() -> FastAPI:
     def update_settings_api(payload: SettingsUpdate) -> dict:
         from pathlib import Path
 
-        from signalpilot.collectors.prometheus import split_userinfo
+        from signalpilot.collectors.prometheus import (
+            REDACTED_URL,
+            split_userinfo,
+            validate_prometheus_url,
+        )
         from signalpilot.config import get_settings
         from signalpilot.storage.config_store import load_user_config, save_user_config
 
@@ -1017,13 +1021,19 @@ def create_app() -> FastAPI:
         cfg = load_user_config(Path(settings.data_dir))
         updates = payload.model_dump(exclude_none=True, exclude={"clear_prometheus_credentials"})
         current = cfg.prometheus_url or settings.prometheus_url
-        if payload.clear_prometheus_credentials:
-            target = updates.get("prometheus_url") or current
-            if target:
-                updates["prometheus_url"] = split_userinfo(target)[0]
-        elif current and updates.get("prometheus_url") == split_userinfo(current)[0]:
+        shown = split_userinfo(current)[0] if current else None
+        submitted = updates.get("prometheus_url")
+        if submitted and submitted != shown and submitted != REDACTED_URL:
+            # Newly typed: keep it as entered, credentials included.
+            try:
+                validate_prometheus_url(submitted)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elif payload.clear_prometheus_credentials and shown:
+            updates["prometheus_url"] = None if shown == REDACTED_URL else shown
+        else:
             # The form posts back the redacted URL; keep the stored one with its credentials.
-            del updates["prometheus_url"]
+            updates.pop("prometheus_url", None)
         if updates:
             cfg = cfg.model_copy(update=updates)
             save_user_config(Path(settings.data_dir), cfg)

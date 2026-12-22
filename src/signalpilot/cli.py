@@ -477,6 +477,15 @@ def config_set(
         console.print(f"[red]Unknown key '{escape(key)}'. Valid: {', '.join(mapping)}[/red]")
         raise typer.Exit(1)
 
+    if field == "prometheus_url":
+        from signalpilot.collectors.prometheus import validate_prometheus_url
+
+        try:
+            validate_prometheus_url(value)
+        except ValueError as exc:
+            err_console.print(str(exc), markup=False, soft_wrap=True)
+            raise typer.Exit(2) from exc
+
     cfg = cfg.model_copy(update={field: value})
     save_user_config(data_dir, cfg)
     get_settings.cache_clear()

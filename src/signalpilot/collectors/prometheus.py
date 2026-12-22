@@ -36,6 +36,8 @@ COMMON_PROMETHEUS_URLS = [
     "http://monitoring-prometheus:9090",
 ]
 
+REDACTED_URL = "<URL redacted: contains '@' outside the host; percent-encode credentials>"
+
 Point = tuple[dict[str, str], datetime, float]
 Fetch = Callable[[str], list[Point]]
 
@@ -52,19 +54,47 @@ def _selector(namespace: str, deployment: Optional[str]) -> str:
 
 
 def split_userinfo(url: str) -> tuple[str, Optional[tuple[str, str]]]:
-    """Split ``user:password@`` off *url*'s netloc: (URL without it, basic-auth pair or None)."""
+    """Split credentials off *url*: (URL safe to show and request, basic-auth pair or None).
+
+    An unencoded ``/``, ``?`` or ``#`` in a password ends the netloc early, leaving the rest
+    of the secret and its ``@`` in the path, query or fragment. So an ``@`` outside the netloc
+    makes the whole URL ``REDACTED_URL``, with one exception: the netloc is a valid
+    ``host[:port]``, a ``/`` path follows it, and every such ``@`` comes after the ``?``.
+    """
+    if url == REDACTED_URL:
+        return url, None
+    url = url.strip()
     schemeless = "://" not in url
     try:
         parts = urlsplit(f"//{url}" if schemeless else url)
-        parts.port  # raises for e.g. an unencoded "/" inside a password
+        parts.port  # raises ValueError for a netloc that is not host[:port]
     except ValueError:
-        return ("<unparseable URL redacted>" if "@" in url else url), None
-    if "@" not in parts.netloc:
+        return (REDACTED_URL if "@" in url else url), None
+    after_netloc = url.split("://", 1)[-1][len(parts.netloc):]
+    query_only = (
+        after_netloc.startswith("/")
+        and "?" in after_netloc
+        and "@" not in after_netloc.split("?", 1)[0]
+        and bool(parts.hostname)
+    )
+    if "@" in after_netloc and not query_only:
+        return REDACTED_URL, None
+    userinfo, at, host = parts.netloc.rpartition("@")
+    if not at:
         return url, None
-    userinfo, _, host = parts.netloc.rpartition("@")
     username, _, password = userinfo.partition(":")
     clean = urlunsplit(parts._replace(netloc=host))
     return clean[2:] if schemeless else clean, (unquote(username), unquote(password))
+
+
+def validate_prometheus_url(url: str) -> None:
+    """Refuse to save a URL whose credentials cannot be told apart from the rest of it."""
+    if split_userinfo(url)[0] == REDACTED_URL:
+        raise ValueError(
+            "Cannot save the Prometheus URL: it has '@' outside the host, so credentials cannot "
+            "be separated from it. To fix it, percent-encode special characters in the password "
+            "(for example '/' as %2F, '?' as %3F, '#' as %23)."
+        )
 
 
 def _error_ratio_queries(selector: str, rate_range: str) -> list[str]:
@@ -141,6 +171,9 @@ class PrometheusCollector(BaseCollector):
         reason = ""
 
         for url in self.tried_urls:
+            if url == REDACTED_URL:
+                reason = "ambiguous URL; percent-encode special characters in the password"
+                continue
             try:
                 r = httpx.get(
                     f"{url}/api/v1/query", params={"query": "up"}, timeout=timeout,

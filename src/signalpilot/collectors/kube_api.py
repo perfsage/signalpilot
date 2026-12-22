@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from kubernetes import client
@@ -23,6 +23,8 @@ IMAGE_ERROR_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName")
 START_UP_REASONS = ("ContainerCreating", "PodInitializing")
 # A pod still starting up after this long is reported as stuck.
 START_UP_GRACE_S = 300
+# Without an analysed period, a failed pod older than this is history.
+FAILED_POD_RECENT_S = 3600
 
 
 def _waiting_signal(status, target: Target, ts: datetime, stuck: bool, label: str) -> Optional[Signal]:
@@ -44,6 +46,33 @@ def _waiting_signal(status, target: Target, ts: datetime, stuck: bool, label: st
         ts=ts, source=SignalSource.KUBE_API, kind=kind, severity=Severity.HIGH,
         target=target, message=message,
     )
+
+
+def _owner_uid(pod) -> Optional[str]:
+    owners = getattr(pod.metadata, "owner_references", None) or []
+    return next((o.uid for o in owners if getattr(o, "controller", False)), None)
+
+
+def _is_healthy(pod) -> bool:
+    if not pod.status:
+        return False
+    return pod.status.phase == "Succeeded" or any(
+        c.type == "Ready" and c.status == "True" for c in pod.status.conditions or []
+    )
+
+
+def _latest(times: list) -> Optional[datetime]:
+    return max((_parse_ts(t) for t in times if t), default=None)
+
+
+def _changed_at(conditions: list, created: datetime) -> datetime:
+    """When the pod last moved on; creation alone says nothing about a re-placed or restarted pod."""
+    return _latest([getattr(c, "last_transition_time", None) for c in conditions]) or created
+
+
+def _failed_at(statuses: list, conditions: list, created: datetime) -> datetime:
+    ended = [getattr(getattr(s, "state", None), "terminated", None) for s in statuses]
+    return _latest([getattr(t, "finished_at", None) for t in ended if t]) or _changed_at(conditions, created)
 
 
 def _parse_ts(ts) -> datetime:
@@ -112,7 +141,12 @@ class KubeApiCollector(BaseCollector):
         )
 
         signals: list[Signal] = []
-        datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        failed_since = (
+            datetime.fromtimestamp(since_ts, timezone.utc)
+            if since_ts is not None else now - timedelta(seconds=FAILED_POD_RECENT_S)
+        )
+        recovered = {_owner_uid(p) for p in pod_list.items if _is_healthy(p)} - {None}
 
         for pod in pod_list.items:
             pod_name = pod.metadata.name
@@ -122,11 +156,19 @@ class KubeApiCollector(BaseCollector):
             conditions = (pod.status.conditions if pod.status else None) or []
             cs_list = (pod.status.container_statuses if pod.status else None) or []
 
-            stuck = (datetime.now(timezone.utc) - pod_ts).total_seconds() > START_UP_GRACE_S
+            phase = (pod.status.phase if pod.status else None) or ""
+            if phase == "Failed":
+                # A failed pod stays in the namespace long after it has been dealt with.
+                statuses = [*(getattr(pod.status, "init_container_statuses", None) or []), *cs_list]
+                if _owner_uid(pod) in recovered or _failed_at(statuses, conditions, pod_ts) < failed_since:
+                    continue
+            stuck = (
+                phase != "Failed"
+                and (now - _changed_at(conditions, pod_ts)).total_seconds() > START_UP_GRACE_S
+            )
 
             # Pending pods that the scheduler has not placed. A placed pod that is still
             # Pending is waiting on a container, which the checks below report.
-            phase = (pod.status.phase if pod.status else None) or ""
             scheduled = any(c.type == "PodScheduled" and c.status == "True" for c in conditions)
             if phase == "Pending" and not scheduled:
                 signals.append(
@@ -300,7 +342,11 @@ class KubeApiCollector(BaseCollector):
                 ics_waiting_reason = getattr(ics_waiting, "reason", "") if ics_waiting else ""
                 ics_last = getattr(ics, "last_state", None)
                 ics_last_term = getattr(ics_last, "terminated", None) if ics_last else None
-                ics_exit_code = getattr(ics_last_term, "exit_code", 0) if ics_last_term else 0
+                ics_term = getattr(ics_state, "terminated", None) if ics_state else None
+                if ics_term and getattr(ics_term, "exit_code", 0) == 0:
+                    continue  # it succeeded, whatever happened on earlier attempts
+                ics_ended = ics_term or ics_last_term
+                ics_exit_code = getattr(ics_ended, "exit_code", 0) if ics_ended else 0
 
                 if ics_waiting_reason == "CrashLoopBackOff" or ics_exit_code != 0:
                     signals.append(Signal(
@@ -332,7 +378,7 @@ class KubeApiCollector(BaseCollector):
                 if signal := _waiting_signal(cs, target, pod_ts, stuck, "Container"):
                     signals.append(signal)
 
-            if phase == "Failed":
+            if phase == "Failed" and not explained_by_init:
                 signals.extend(_failed_signals(pod, [*init_cs_list, *cs_list], target_name=pod_name,
                                                namespace=namespace, ts=pod_ts))
 

@@ -36,6 +36,7 @@ from signalpilot.rca.rules import (
     rule_service_endpoints,
     rule_uncompared_errors,
 )
+from signalpilot.rca.scoring import deduplicate
 
 T0 = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -540,6 +541,7 @@ class TestRuleUncomparedErrors:
         assert finding.severity == Severity.MEDIUM
         assert finding.target.name == "api"
         assert "287 error line(s)" in finding.explanation
+        assert "100% of all lines" in finding.explanation
         assert [f.kind for f in finding.fixes] == ["info"]
 
     def test_is_high_and_names_the_rollout_when_one_was_found(self):
@@ -683,3 +685,58 @@ def test_a_stuck_container_is_explained_by_the_latest_event_of_its_pod():
     ]))[0]
     assert "FailedMount: hostPath type check failed" in finding.explanation
     assert finding.evidence[-1] == event
+
+
+@pytest.mark.parametrize("message", [
+    "Created: Created container configmap-reload",
+    'Failed: Failed to pull image "acme/secret-manager": rpc error: code = NotFound desc = not found',
+])
+def test_a_name_containing_configmap_or_secret_is_not_a_missing_one(message):
+    assert rule_configmap_error(make_ctx(signals=[_event("a-pod", message)])) == []
+
+
+@pytest.mark.parametrize("message", [
+    'Failed: Error: configmap "settings" not found',
+    'FailedMount: MountVolume.SetUp failed for volume "v" : secret "tls" not found',
+    "Failed: Error: couldn't find key url in ConfigMap ns/settings",
+])
+def test_kubelet_missing_config_messages_are_recognised(message):
+    assert rule_configmap_error(make_ctx(signals=[_event("a-pod", message)]))
+
+
+def test_a_normal_event_is_never_a_missing_configmap():
+    event = _event("a-pod", 'configmap "settings" not found').model_copy(update={"severity": Severity.INFO})
+    assert rule_configmap_error(make_ctx(signals=[event])) == []
+
+
+def _errors(count: int, template: str) -> LogCluster:
+    return LogCluster(fingerprint=template, template=template, count_before=0, count_after=count, is_new=False)
+
+
+ROLLOUT = DeployChange(deployment="api", namespace="ns", from_revision="3", to_revision="4", deploy_time=T0)
+
+
+def test_lines_that_only_mention_an_error_field_are_not_errors():
+    clusters = [_errors(40, 'level=info msg="sync done" error=nil'), _errors(30, "DEBUG error handler registered")]
+    assert rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT)) == []
+
+
+def test_a_small_share_of_errors_after_a_rollout_does_not_fail_the_gate():
+    clusters = [_errors(10, "ERROR timeout calling db"), _errors(3990, "INFO request served")]
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.MEDIUM
+
+
+def test_pods_failing_for_two_reasons_keep_both_findings():
+    findings = rule_container_unavailable(make_ctx(signals=[
+        make_sig(SignalKind.CONTAINER_UNAVAILABLE, name=pod, msg=f"Container {c} cannot start: {reason}")
+        .model_copy(update={"target": Target(kind="Pod", namespace="ns", name=pod, container=c)})
+        for pod, c, reason in (
+            ("a-pod", "x", "RunContainerError"),
+            ("a-pod", "y", "CreateContainerError"),
+            ("b-pod", "y", "CreateContainerError"),
+        )
+    ]))
+    kept = deduplicate(findings)
+    assert len(kept) == 2
+    assert any("b-pod" in f.explanation for f in kept)

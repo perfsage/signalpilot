@@ -38,11 +38,14 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
     """
     Remove near-duplicate findings.
     Two findings are duplicates if they have the same rule_id AND same target name.
+    Containers of one pod can be unavailable for different reasons, so those keep the container.
     Keep the one with higher score.
     """
     seen: dict[str, Finding] = {}
     for f in findings:
         key = f"{f.rule_id}:{f.target.namespace}/{f.target.name}"
+        if f.rule_id == "container_unavailable":
+            key += f"/{f.target.container}"
         if key not in seen or score_finding(f) > score_finding(seen[key]):
             seen[key] = f
     return list(seen.values())

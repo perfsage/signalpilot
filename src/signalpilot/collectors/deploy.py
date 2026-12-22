@@ -155,6 +155,16 @@ def _reused_since(replica_set, namespace: str) -> Optional[datetime]:
     return min((_parse_ts(p.metadata.creation_timestamp) for p in pods.items), default=None)
 
 
+def _rollout_completed_at(deployment) -> Optional[datetime]:
+    """When the Deployment last made rollout progress. Replacing pods later does not move it."""
+    conditions = getattr(getattr(deployment, "status", None), "conditions", None) or []
+    return next(
+        (_parse_ts(c.last_update_time) for c in conditions
+         if c.type == "Progressing" and getattr(c, "last_update_time", None)),
+        None,
+    )
+
+
 def get_deploy_change(
     namespace: str,
     deployment: str,
@@ -169,7 +179,7 @@ def get_deploy_change(
     apps_api = client.AppsV1Api()
 
     try:
-        apps_api.read_namespaced_deployment(name=deployment, namespace=namespace)
+        live = apps_api.read_namespaced_deployment(name=deployment, namespace=namespace)
     except ApiException:
         return None
 
@@ -213,7 +223,9 @@ def get_deploy_change(
     if not isinstance(curr_annotations, dict):
         curr_annotations = vars(curr_annotations)
     if "deployment.kubernetes.io/revision-history" in curr_annotations:
-        deploy_time = _reused_since(curr_rs, namespace) or deploy_time
+        # The earlier of the two: pods date the start, unless they were all replaced since.
+        seen = [_reused_since(curr_rs, namespace), _rollout_completed_at(live)]
+        deploy_time = min((t for t in seen if t), default=deploy_time)
     prev_replicas = getattr(prev_rs.spec, "replicas", None) or 0
     curr_replicas = getattr(curr_rs.spec, "replicas", None) or 0
 

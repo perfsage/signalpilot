@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -252,10 +252,91 @@ def test_a_failed_pod_is_reported_with_its_exit_code_not_as_a_probe_failure() ->
             "phase": "Failed",
             "conditions": [_SCHEDULED, _NOT_READY],
             "container_statuses": [_status("app", {
-                "running": None, "waiting": None, "terminated": {"reason": "Error", "exit_code": 1},
+                "running": None, "waiting": None,
+                "terminated": {"reason": "Error", "exit_code": 1, "finished_at": _ago(minutes=1)},
             })],
         },
     }]})
     signals = collector.collect("default")
     assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
     assert signals[0].message == "Container app failed: Error (exit code 1)"
+
+
+def _ago(**delta) -> str:
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat()
+
+
+def _exited(code: int, finished: str) -> dict:
+    return {
+        "running": None, "waiting": None,
+        "terminated": {"reason": "Error" if code else "Completed", "exit_code": code, "finished_at": finished},
+    }
+
+
+def _pod(name: str, phase: str, status: dict, owner: str | None = None, created: str | None = None) -> dict:
+    metadata = {"name": name, "namespace": "default", "creation_timestamp": created or _ago(days=10)}
+    if owner:
+        metadata["owner_references"] = [{"uid": owner, "kind": "ReplicaSet", "controller": True}]
+    return {"metadata": metadata, "spec": {"containers": []}, "status": {"phase": phase, **status}}
+
+
+def _collect(*pods: dict, since_ts: float | None = None) -> list:
+    collector = KubeApiCollector()
+    collector._api = MagicMock()
+    collector._api.list_namespaced_pod.return_value = make_pod_list({"items": list(pods)})
+    return collector.collect("default", since_ts=since_ts)
+
+
+def _failed(name: str, finished: str, owner: str | None = None) -> dict:
+    return _pod(name, "Failed", {
+        "conditions": [_SCHEDULED, _NOT_READY], "container_statuses": [_status("app", _exited(1, finished))],
+    }, owner)
+
+
+def test_a_failed_pod_from_days_ago_is_history() -> None:
+    assert _collect(_failed("job-1", _ago(days=10))) == []
+
+
+def test_a_failed_pod_inside_the_analysed_period_is_reported() -> None:
+    since = (datetime.now(timezone.utc) - timedelta(hours=6)).timestamp()
+    signals = _collect(_failed("job-1", _ago(hours=3)), since_ts=since)
+    assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
+
+
+@pytest.mark.parametrize("phase", ["Running", "Succeeded"])
+def test_a_failed_pod_whose_owner_has_recovered_is_not_reported(phase: str) -> None:
+    ready = {"type": "Ready", "status": "True", "reason": None}
+    other = _pod("job-2", phase, {"conditions": [ready], "container_statuses": []}, owner="u1")
+    assert _collect(_failed("job-1", _ago(minutes=5), owner="u1"), other) == []
+
+
+def test_an_evicted_pod_is_dated_by_its_conditions() -> None:
+    disrupted = {"type": "DisruptionTarget", "status": "True", "reason": "x", "last_transition_time": _ago(days=10)}
+    assert _collect(_pod("api-1", "Failed", {"reason": "Evicted", "conditions": [disrupted], "container_statuses": []})) == []
+
+
+def test_a_failed_init_container_is_the_cause_even_while_the_app_shows_initializing() -> None:
+    signals = _collect(_pod("job-1", "Failed", {
+        "conditions": [_SCHEDULED],
+        "init_container_statuses": [_status("migrate", _exited(1, _ago(minutes=2)))],
+        "container_statuses": [_status("app", _waiting("PodInitializing"))],
+    }))
+    assert _summary(signals) == [(SignalKind.CRASH_LOOP, "migrate")]
+    assert "exit_code=1" in signals[0].message
+
+
+def test_an_init_container_that_succeeded_on_retry_is_not_a_failure() -> None:
+    status = _status("migrate", _exited(0, _ago(days=1)), restart_count=1)
+    status["last_state"] = {"terminated": {"exit_code": 1}}
+    signals = _collect(_pod("api-1", "Running", {
+        "conditions": [_SCHEDULED], "init_container_statuses": [status], "container_statuses": [],
+    }))
+    assert signals == []
+
+
+def test_a_slow_scheduled_pod_is_not_stuck_right_after_it_is_placed() -> None:
+    placed = {**_SCHEDULED, "last_transition_time": _ago(seconds=20)}
+    signals = _collect(_pod("api-1", "Pending", {
+        "conditions": [placed], "container_statuses": [_status("app", _waiting("ContainerCreating"))],
+    }, created=_ago(minutes=6)))
+    assert signals == []

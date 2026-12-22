@@ -33,6 +33,20 @@ DEPLOYMENT_POD_NAME = re.compile(
     r"(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}"
 )
 
+# What the kubelet says when a ConfigMap, Secret or one of their keys is missing.
+MISSING_CONFIG_PATTERN = re.compile(
+    r"""(?i)\b(configmap|secret)s? ["'][^"']+["'] not found|couldn't find key"""
+    r"""|references non-existent (config|secret) key|\bCreateContainerConfigError\b"""
+)
+# Lines logged below error level, or that only carry an empty error field.
+NOT_AN_ERROR_PATTERN = re.compile(
+    r"""\b(INFO|DEBUG|TRACE|WARN|WARNING)\b"""
+    r"""|(?i:\blevel"?\s*[=:]\s*"?(info|debug|trace|warn))"""
+    r"""|(?i:\berr(or)?"?\s*[=:]\s*"?(nil|null|none|<nil>|false)\b)"""
+)
+# Below this share of all lines, uncompared errors do not fail a gate on their own.
+UNCOMPARED_ERROR_HIGH_SHARE = 0.05
+
 # Fewer uncompared error lines than this are treated as noise.
 UNCOMPARED_ERROR_MIN_LINES = 10
 
@@ -559,15 +573,17 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
     """
     clusters = [
         c for c in ctx.log_clusters
-        if not c.is_new and c.count_before == 0 and ERROR_PATTERN.search(c.template)
+        if not c.is_new and c.count_before == 0
+        and ERROR_PATTERN.search(c.template) and not NOT_AN_ERROR_PATTERN.search(c.template)
     ]
     total = sum(c.count_after for c in clusters)
     if total < UNCOMPARED_ERROR_MIN_LINES:
         return []
     clusters.sort(key=lambda c: -c.count_after)
+    share = total / sum(c.count_after for c in ctx.log_clusters)
 
     explanation = (
-        f"{total} error line(s) in {len(clusters)} pattern(s) were logged, for example "
+        f"{total} error line(s) ({share:.0%} of all lines) in {len(clusters)} pattern(s) were logged, for example "
         f"'{clusters[0].template[:80]}'. There is no usable baseline for them, so it is unknown "
         "whether they are new. "
     )
@@ -581,7 +597,7 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
     return [Finding(
         id=_finding_id(),
         title="Errors in the logs with no baseline to compare",
-        severity=Severity.HIGH if change else Severity.MEDIUM,
+        severity=Severity.HIGH if change and share >= UNCOMPARED_ERROR_HIGH_SHARE else Severity.MEDIUM,
         confidence=0.6,
         blast_radius=0.0,
         target=Target(
@@ -768,10 +784,7 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
 def _config_events(ctx: RcaContext) -> list[Signal]:
     return [
         s for s in ctx.signals_by_kind(SignalKind.EVENT)
-        if any(kw in s.message for kw in (
-            "CreateContainerConfigError", "ConfigError",
-            "configmap", "secret", "couldn't find key",
-        ))
+        if s.severity != Severity.INFO and MISSING_CONFIG_PATTERN.search(s.message)
     ]
 
 

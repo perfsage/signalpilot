@@ -93,6 +93,7 @@ class TestRedactSecrets:
             ('password "Hunter2Pass" not found', "Hunter2Pass"),
             ('api_key "sk-abc" not found', "sk-abc"),
             ('Secret "Hunter2Pass" not found', "Hunter2Pass"),
+            ('client_secret "abc123def" not found', "abc123def"),
         ],
     )
     def test_quoted_and_punctuated_values_are_redacted(self, raw: str, leak: str):

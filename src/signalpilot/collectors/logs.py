@@ -39,7 +39,7 @@ _SECRET_KV_RE = re.compile(
     r"(?i)((?:\\?[\"'])?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)(?:\\?[\"'])?)"
     r"(\s*[=:]\s*|\s+)"
     # Kubernetes names a missing Secret as `secret "<name>" not found`; the name is not the secret
-    r"(?!(?<=(?-i:secret) )(?-i:\"[a-z0-9.-]+\" not found))"
+    r"(?!(?<=(?-i:\bsecret) )(?-i:\"[a-z0-9.-]+\" not found))"
     r"(?:\\\"(?:[^\"\\\r\n]|\\[^\"\r\n])*\\\""  # \"value\" inside escaped JSON
     r"|\"(?:[^\"\\\r\n]|\\.)*\""  # "value"
     r"|'[^'\r\n]*'"  # 'value'

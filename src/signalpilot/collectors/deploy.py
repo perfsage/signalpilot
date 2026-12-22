@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
 
 from kubernetes import client
@@ -140,6 +141,20 @@ def _diff_config_refs(prev_containers, curr_containers) -> list[str]:
     return sorted((prev_refs ^ curr_refs))
 
 
+def _reused_since(replica_set, namespace: str) -> Optional[datetime]:
+    """When a reused ReplicaSet (rollback or re-deploy) went live: its oldest pod's start.
+
+    Its creation time is when that template was first deployed. Returns None without pods.
+    """
+    labels = replica_set.spec.selector.match_labels
+    pairs = labels if isinstance(labels, dict) else vars(labels)
+    pods = client.CoreV1Api().list_namespaced_pod(
+        namespace=namespace,
+        label_selector=",".join(f"{key}={value}" for key, value in sorted(pairs.items())),
+    )
+    return min((_parse_ts(p.metadata.creation_timestamp) for p in pods.items), default=None)
+
+
 def get_deploy_change(
     namespace: str,
     deployment: str,
@@ -194,6 +209,11 @@ def get_deploy_change(
     )
 
     deploy_time = _parse_ts(getattr(curr_rs.metadata, "creation_timestamp", None))
+    curr_annotations = curr_rs.metadata.annotations
+    if not isinstance(curr_annotations, dict):
+        curr_annotations = vars(curr_annotations)
+    if "deployment.kubernetes.io/revision-history" in curr_annotations:
+        deploy_time = _reused_since(curr_rs, namespace) or deploy_time
     prev_replicas = getattr(prev_rs.spec, "replicas", None) or 0
     curr_replicas = getattr(curr_rs.spec, "replicas", None) or 0
 

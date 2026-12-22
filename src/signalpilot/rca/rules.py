@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
+from signalpilot.analysis.logs import ERROR_PATTERN
 from signalpilot.config import get_settings
 from signalpilot.models import (
     DeployChange,
@@ -25,6 +26,9 @@ from signalpilot.models import (
     SignalKind,
     Target,
 )
+
+# Fewer uncompared error lines than this are treated as noise.
+UNCOMPARED_ERROR_MIN_LINES = 10
 
 
 class RcaContext:
@@ -530,6 +534,58 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
     )]
 
 
+def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
+    """Errors with no usable baseline to compare against: report them, without calling them new.
+
+    This is the usual case after a rollout, because the previous pods and their logs are gone.
+    """
+    clusters = [
+        c for c in ctx.log_clusters
+        if not c.is_new and c.count_before == 0 and ERROR_PATTERN.search(c.template)
+    ]
+    total = sum(c.count_after for c in clusters)
+    if total < UNCOMPARED_ERROR_MIN_LINES:
+        return []
+    clusters.sort(key=lambda c: -c.count_after)
+
+    explanation = (
+        f"{total} error line(s) in {len(clusters)} pattern(s) were logged, for example "
+        f"'{clusters[0].template[:80]}'. There is no usable baseline for them, so it is unknown "
+        "whether they are new. "
+    )
+    change = ctx.deploy_change
+    if change:
+        explanation += (
+            f"A rollout from revision {change.from_revision} to {change.to_revision} was found; "
+            "check whether it introduced them."
+        )
+
+    return [Finding(
+        id=_finding_id(),
+        title="Errors in the logs with no baseline to compare",
+        severity=Severity.HIGH if change else Severity.MEDIUM,
+        confidence=0.6,
+        blast_radius=0.0,
+        target=Target(
+            kind="Deployment", namespace=ctx.namespace, name=ctx.deployment or ctx.namespace,
+        ),
+        evidence=list(clusters[:3]),
+        explanation=explanation,
+        fixes=[
+            Fix(
+                description="Inspect the errors in the logs",
+                kind="info",
+                kubectl_snippet=(
+                    f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
+                    "| grep -i 'error\\|exception'"
+                ),
+                expected_improvement="Identify what is failing and since when",
+            ),
+        ],
+        rule_id="uncompared_errors",
+    )]
+
+
 def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
     """A worse p95, a p95 above the configured threshold, or new slow-request log patterns."""
     threshold_s = get_settings().latency_p95_threshold_s
@@ -827,6 +883,7 @@ ALL_RULES = [
     rule_probe_failure,
     rule_pending_unschedulable,
     rule_code_regression,
+    rule_uncompared_errors,
     rule_network_latency,
     rule_configmap_error,
     rule_init_container_fail,

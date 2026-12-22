@@ -30,6 +30,7 @@ from signalpilot.rca.rules import (
     rule_oom_killed,
     rule_pending_unschedulable,
     rule_probe_failure,
+    rule_uncompared_errors,
 )
 
 T0 = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
@@ -519,3 +520,43 @@ class TestFindingsNameTheAffectedPod:
             value=30.0, message="Latency p95: 30000ms",
         )
         assert rule_latency_spike(make_ctx(signals=[slow]))[0].target.name == "checkout"
+
+
+class TestRuleUncomparedErrors:
+    """Errors seen with no usable baseline are reported without calling them a regression."""
+
+    def _cluster(self, count: int, before: int = 0, is_new: bool = False, template: str = "ERROR order is None"):
+        return LogCluster(
+            fingerprint="1", template=template, count_before=before, count_after=count, is_new=is_new,
+        )
+
+    def test_reports_errors_that_could_not_be_compared(self):
+        finding = rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287)], deployment="api"))[0]
+        assert finding.rule_id == "uncompared_errors"
+        assert finding.severity == Severity.MEDIUM
+        assert finding.target.name == "api"
+        assert "287 error line(s)" in finding.explanation
+        assert [f.kind for f in finding.fixes] == ["info"]
+
+    def test_is_high_and_names_the_rollout_when_one_was_found(self):
+        change = DeployChange(
+            deployment="api", namespace="ns", from_revision="3", to_revision="4", deploy_time=T0,
+        )
+        ctx = make_ctx(log_clusters=[self._cluster(287)], deploy_change=change, deployment="api")
+        finding = rule_uncompared_errors(ctx)[0]
+        assert finding.severity == Severity.HIGH
+        assert "revision 3 to 4" in finding.explanation
+        assert all(f.kind != "rollback" for f in finding.fixes)
+
+    def test_silent_for_a_few_stray_errors(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(9)])) == []
+
+    def test_silent_for_errors_that_were_already_in_the_baseline(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287, before=200)])) == []
+
+    def test_silent_when_the_errors_are_already_reported_as_new(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287, is_new=True)])) == []
+
+    def test_silent_for_lines_that_are_not_errors(self):
+        cluster = self._cluster(287, template="INFO request served")
+        assert rule_uncompared_errors(make_ctx(log_clusters=[cluster])) == []

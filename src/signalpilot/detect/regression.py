@@ -10,7 +10,7 @@ from typing import Optional
 
 import numpy as np
 
-from signalpilot.config import get_settings
+from signalpilot.config import DEFAULT_REGRESSION_MIN_DELTA, get_settings
 from signalpilot.models import RegressionWindow, Signal, SignalKind
 
 _NUMERIC_KINDS: frozenset[SignalKind] = frozenset(
@@ -38,6 +38,9 @@ def _iqr_filtered_values(signals: list[Signal], kind: SignalKind) -> list[float]
     arr = np.array(values, dtype=float)
     q1, q3 = np.percentile(arr, 25), np.percentile(arr, 75)
     iqr = q3 - q1
+    if iqr == 0:
+        # Mostly-constant series (e.g. zero errors): a fence here would discard every change.
+        return values
     lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
     return arr[(arr >= lower) & (arr <= upper)].tolist()
 
@@ -80,6 +83,7 @@ def detect_regressions(
     settings = get_settings()
     z_threshold = settings.regression_z_score_threshold
     min_pct = settings.regression_min_pct_change
+    min_delta = {**DEFAULT_REGRESSION_MIN_DELTA, **settings.regression_min_delta}
 
     if target_name is not None:
         before_signals = [s for s in before_signals if s.target.name == target_name]
@@ -96,9 +100,16 @@ def detect_regressions(
 
         before_mean = float(np.mean(before_vals))
         after_mean = float(np.mean(after_vals))
-        pct_change = (after_mean - before_mean) / max(abs(before_mean), 1e-9)
+        floor = min_delta[kind.value]
+        delta = after_mean - before_mean
+        pct_change = delta / max(abs(before_mean), floor)
         z_score = compute_z_score(before_vals, after_vals)
-        is_regression = abs(z_score) >= z_threshold and abs(pct_change) >= min_pct
+        # Every tracked metric is higher-is-worse, so an improvement is never a regression.
+        if len(before_vals) > 1 and float(np.std(before_vals, ddof=1)) < 1e-9:
+            # Flat baseline, z-score undefined. A rise from zero has no meaningful percentage.
+            is_regression = delta > floor and (before_mean == 0 or pct_change >= min_pct)
+        else:
+            is_regression = delta > 0 and z_score >= z_threshold and pct_change >= min_pct
 
         windows.append(
             RegressionWindow(

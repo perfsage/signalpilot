@@ -47,6 +47,7 @@ class EventsCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         api = self._get_api()
         selector = pod_selector or resolve_pod_selector(
@@ -61,6 +62,7 @@ class EventsCollector(BaseCollector):
             if since_ts
             else now - timedelta(hours=1)
         )
+        upper = datetime.fromtimestamp(until_ts, tz=timezone.utc) if until_ts else None
 
         signals: list[Signal] = []
         for event in event_list.items:
@@ -74,20 +76,33 @@ class EventsCollector(BaseCollector):
             event_type = getattr(event, "type", "Normal") or "Normal"
             severity = Severity.HIGH if event_type == "Warning" else Severity.INFO
 
-            event_ts = (
-                getattr(event, "last_timestamp", None)
-                or getattr(event, "event_time", None)
-                or getattr(event, "first_timestamp", None)
+            first_raw = (
+                getattr(event, "first_timestamp", None) or getattr(event, "event_time", None)
             )
-            event_ts = _parse_ts(event_ts)
+            last_raw = (
+                getattr(event, "last_timestamp", None)
+                or getattr(getattr(event, "series", None), "last_observed_time", None)
+                or getattr(event, "event_time", None)
+            )
+            last_seen = _parse_ts(last_raw or first_raw)
+            first_seen = _parse_ts(first_raw) if first_raw else last_seen
 
-            if event_ts < cutoff:
+            # Keep any event whose [first, last] range overlaps [cutoff, upper].
+            if last_seen < cutoff:
                 continue
+            if upper is not None and first_seen > upper:
+                continue
+            event_ts = last_seen
+            if upper is not None and last_seen > upper:
+                event_ts = max(first_seen, cutoff)
 
             reason = getattr(event, "reason", "") or ""
             message = getattr(event, "message", "") or ""
 
             target = Target(kind=obj_kind, namespace=namespace, name=obj_name)
+            text = f"{reason}: {message}"
+            if first_seen != last_seen:
+                text += f" (first seen {first_seen.isoformat()}, last seen {last_seen.isoformat()})"
 
             signals.append(
                 Signal(
@@ -96,7 +111,11 @@ class EventsCollector(BaseCollector):
                     kind=SignalKind.EVENT,
                     severity=severity,
                     target=target,
-                    message=f"{reason}: {message}",
+                    message=text,
+                    labels={
+                        "first_seen": first_seen.isoformat(),
+                        "last_seen": last_seen.isoformat(),
+                    },
                 )
             )
 

@@ -188,8 +188,6 @@ def scan_namespace_sizing(namespace: str) -> NamespaceSizingReport:
             if cpu_mc <= 0 and mem_b <= 0 and not report.metrics_available:
                 continue
 
-            cpu_req_mc = _parse_cpu(spec["cpu_request"]) if spec["cpu_request"] else None
-            mem_req_b = _parse_memory(spec["mem_request"]) if spec["mem_request"] else None
             cpu_lim_mc = _parse_cpu(spec["cpu_limit"]) if spec["cpu_limit"] else None
             mem_lim_b = _parse_memory(spec["mem_limit"]) if spec["mem_limit"] else None
 

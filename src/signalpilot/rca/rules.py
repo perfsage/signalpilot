@@ -10,9 +10,12 @@ then the scorer deduplicates and ranks them.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Optional
 
+from signalpilot.analysis.logs import ERROR_PATTERN
+from signalpilot.config import get_settings
 from signalpilot.models import (
     DeployChange,
     Finding,
@@ -24,6 +27,33 @@ from signalpilot.models import (
     SignalKind,
     Target,
 )
+
+# <deployment>-<pod-template-hash>-<suffix>, in the alphabet Kubernetes generates names from.
+DEPLOYMENT_POD_NAME = re.compile(
+    r"(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}"
+)
+
+# What the kubelet says when a ConfigMap, Secret or one of their keys is missing.
+MISSING_CONFIG_PATTERN = re.compile(
+    r"""(?i)\b(configmap|secret)s? ["'][^"']+["'] not found|couldn't find key"""
+    r"""|references non-existent (config|secret) key|\bCreateContainerConfigError\b"""
+)
+# Lines logged below error level, or that only carry an empty error field.
+NOT_AN_ERROR_PATTERN = re.compile(
+    r"""\b(INFO|DEBUG|TRACE|WARN|WARNING)\b"""
+    r"""|(?i:\blevel"?\s*[=:]\s*"?(info|debug|trace|warn))"""
+    r"""|(?i:\berr(or)?"?\s*[=:]\s*"?(nil|null|none|<nil>|false)\b)"""
+)
+# Unindented lines that continue an earlier record (stack traces). With the indented ones,
+# they must not dilute the error share.
+CONTINUATION_PATTERN = re.compile(
+    r"""^(at (<\*>|[\w$.]+\S*\()|\.\.\. |Caused by:|Traceback \(|File ["<]|(\w+\.)+\w*(Exception|Error)\b)"""
+)
+# Below this share of all lines, uncompared errors do not fail a gate on their own.
+UNCOMPARED_ERROR_HIGH_SHARE = 0.05
+
+# Fewer uncompared error lines than this are treated as noise.
+UNCOMPARED_ERROR_MIN_LINES = 10
 
 
 class RcaContext:
@@ -54,8 +84,9 @@ class RcaContext:
         return [s for s in self.signals if s.kind == kind]
 
     def has_regression(self, metric: str) -> Optional[RegressionWindow]:
+        """A worsening regression of *metric*. All tracked metrics are higher-is-worse."""
         for r in self.regressions:
-            if r.metric == metric and r.is_regression:
+            if r.metric == metric and r.is_regression and r.after_mean > r.before_mean:
                 return r
         return None
 
@@ -64,7 +95,30 @@ def _finding_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
+def _workload(ctx: RcaContext, pod_name: str) -> str:
+    """The deployment under analysis, else the one a ReplicaSet pod name points to.
+
+    Pods of other workloads get the placeholder, so no command names the wrong object.
+    """
+    if ctx.deployment:
+        return ctx.deployment
+    match = DEPLOYMENT_POD_NAME.fullmatch(pod_name)
+    return match.group(1) if match else "DEPLOYMENT"
+
+
+def _about(signals: list[Signal], pod_name: str) -> list[Signal]:
+    return [s for s in signals if s.target.name == pod_name]
+
+
 # ─────────────────────────── Individual Rules ────────────────────────────── #
+
+def _pod_list(signals: list[Signal]) -> str:
+    """A sentence naming the pods, when a finding stands for more than one."""
+    pods = list(dict.fromkeys(s.target.name for s in signals))
+    if len(pods) < 2:
+        return ""
+    return f" {len(pods)} pods: {', '.join(pods[:5])}{', ...' if len(pods) > 5 else ''}."
+
 
 def rule_oom_killed(ctx: RcaContext) -> list[Finding]:
     """OOMKilled signal → undersized memory limit."""
@@ -127,8 +181,8 @@ def rule_oom_killed(ctx: RcaContext) -> list[Finding]:
                 description="Raise container memory limit",
                 kind="patch",
                 kubectl_snippet=(
-                    f'kubectl set resources deployment {sig.target.name.split("-")[0]} '
-                    f'-c {sig.target.container or "app"} '
+                    f'kubectl set resources deployment {_workload(ctx, sig.target.name)} '
+                    f'-n {ctx.namespace} -c {sig.target.container or "app"} '
                     + (f"--limits=memory={proposed_limit}" if proposed_limit else "--limits=memory=<NEW_LIMIT>")
                 ),
                 expected_improvement="OOMKilled events should stop",
@@ -154,8 +208,8 @@ def rule_cpu_throttled(ctx: RcaContext) -> list[Finding]:
 
     latency_reg = ctx.has_regression(SignalKind.LATENCY_P95.value)
 
-    evidence = list(high_throttle[:3])
-    sig = high_throttle[0]
+    sig = max(high_throttle, key=lambda s: s.value or 0.0)
+    evidence = _about(high_throttle, sig.target.name)[:3]
 
     confidence = 0.7
     if latency_reg:
@@ -192,7 +246,7 @@ def rule_cpu_throttled(ctx: RcaContext) -> list[Finding]:
             kind="patch",
             kubectl_snippet=(
                 "kubectl set resources deployment "
-                + (ctx.deployment or sig.target.name.rsplit("-", 2)[0])
+                + f"{_workload(ctx, sig.target.name)} -n {ctx.namespace}"
                 + f" --limits=cpu={proposed_limit or '<NEW_LIMIT>'}"
                 + (f" --requests=cpu={proposed_limit}" if proposed_limit else "")
             ),
@@ -241,14 +295,18 @@ def rule_crash_loop(ctx: RcaContext) -> list[Finding]:
     fixes = [Fix(
         description="Check container logs for crash reason",
         kind="info",
-        kubectl_snippet=f"kubectl logs {sig.target.name} -c {sig.target.container or 'app'} --previous",
+        kubectl_snippet=(
+            f"kubectl logs -n {ctx.namespace} {sig.target.name} -c {sig.target.container or 'app'} --previous"
+        ),
         expected_improvement="Identify crash cause from logs",
     )]
     if config_changed:
         fixes.append(Fix(
             description="Roll back to previous revision if config change is the cause",
             kind="rollback",
-            kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or sig.target.name.rsplit('-', 2)[0]}",
+            kubectl_snippet=(
+                f"kubectl rollout undo deployment/{_workload(ctx, sig.target.name)} -n {ctx.namespace}"
+            ),
             expected_improvement="CrashLoopBackOff should stop if config change was the cause",
         ))
 
@@ -281,14 +339,24 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
     # Corroborate with events
     event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
                   if any(kw in s.message for kw in ("ImagePull", "ErrImage", "pull", "image"))]
-    evidence.extend(event_sigs[:2])
+    evidence.extend(_about(event_sigs, sig.target.name)[:2])
     # Corroborate with PENDING or PROBE signals
     other_sigs = ctx.signals_by_kind(SignalKind.PENDING_POD) + ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
-    evidence.extend(other_sigs[:1])
+    evidence.extend(_about(other_sigs, sig.target.name)[:1])
 
     bad_image = None
     if ctx.deploy_change and ctx.deploy_change.image_diffs:
         bad_image = ctx.deploy_change.image_diffs[0].to_image
+
+    workload = _workload(ctx, sig.target.name)
+    rollback = [
+        Fix(
+            description="Roll back to previous image",
+            kind="rollback",
+            kubectl_snippet=f"kubectl rollout undo deployment/{workload} -n {ctx.namespace}",
+            expected_improvement="Pods should start pulling the previous working image",
+        )
+    ] if ctx.deploy_change else []
 
     return [Finding(
         id=_finding_id(),
@@ -302,23 +370,16 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
             "Kubernetes cannot pull the container image"
             + (f" '{bad_image}'" if bad_image else "")
             + ". Possible causes: wrong tag, registry auth failure, network issue, or image doesn't exist."
+            + _pod_list(img_sigs)
         ),
         fixes=[
             Fix(
                 description="Verify the image tag exists in the registry",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or sig.target.name.rsplit('-', 2)[0]}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="Confirm exact error (auth vs tag not found)",
             ),
-            Fix(
-                description="Roll back to previous image",
-                kind="rollback",
-                kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or sig.target.name.rsplit('-', 2)[0]}",
-                expected_improvement="Pods should start pulling the previous working image",
-            ),
+            *rollback,
         ],
         rule_id="image_pull_error",
     )]
@@ -326,17 +387,17 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
 
 def rule_probe_failure(ctx: RcaContext) -> list[Finding]:
     """Readiness/liveness probe failures → probe misconfiguration."""
-    probe_sigs = ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
+    probe_sigs = [s for s in ctx.signals_by_kind(SignalKind.PROBE_FAILURE) if s.target.kind == "Pod"]
     if not probe_sigs:
         return []
 
     sig = probe_sigs[0]
-    evidence: list = list(probe_sigs[:2])
-    event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
+    evidence: list = _about(probe_sigs, sig.target.name)[:2]
+    event_sigs = [s for s in _about(ctx.signals_by_kind(SignalKind.EVENT), sig.target.name)
                   if any(kw in s.message for kw in ("Unhealthy", "probe", "Readiness", "Liveness"))]
     evidence.extend(event_sigs[:1])
     # Add log signals as corroborating evidence
-    log_err_sigs = ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE)
+    log_err_sigs = _about(ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE), sig.target.name)
     evidence.extend(log_err_sigs[:1])
 
     probe_info = ""
@@ -386,14 +447,14 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
     event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
                   if "FailedScheduling" in s.message or "Insufficient" in s.message]
 
-    sig = pending_sigs[0]
-    evidence: list = list(pending_sigs[:2]) + list(event_sigs[:2])
-    # Corroborate with node condition signals (resource requests)
-    node_cond_sigs = ctx.signals_by_kind(SignalKind.NODE_CONDITION)
-    evidence.extend(node_cond_sigs[:1])
-    # Corroborate with probe failure signals
-    probe_sigs_corr = ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
-    evidence.extend(probe_sigs_corr[:1])
+    # Prefer the pod the scheduler actually rejected.
+    rejected = {s.target.name for s in event_sigs}
+    sig = next((s for s in pending_sigs if s.target.name in rejected), pending_sigs[0])
+    name = sig.target.name
+    event_sigs = _about(event_sigs, name)
+    evidence: list = _about(pending_sigs, name)[:2] + event_sigs[:2]
+    # Corroborate with the pod's resource requests
+    evidence.extend(_about(ctx.signals_by_kind(SignalKind.NODE_CONDITION), name)[:1])
 
     return [Finding(
         id=_finding_id(),
@@ -418,7 +479,10 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
             Fix(
                 description="Reduce CPU/memory requests if over-requested",
                 kind="patch",
-                kubectl_snippet=f"kubectl set resources deployment/{ctx.deployment or 'DEPLOYMENT'} --requests=cpu=100m,memory=128Mi",
+                kubectl_snippet=(
+                    f"kubectl set resources deployment/{_workload(ctx, name)} -n {ctx.namespace} "
+                    "--requests=cpu=100m,memory=128Mi"
+                ),
                 expected_improvement="Pod should schedule if requests are within node capacity",
             ),
         ],
@@ -427,7 +491,7 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
 
 
 def rule_code_regression(ctx: RcaContext) -> list[Finding]:
-    """New error log pattern after deploy → code regression."""
+    """New error log pattern → code regression after a deploy, neutral finding otherwise."""
     new_error_clusters = [c for c in ctx.log_clusters if c.is_new]
     if not new_error_clusters:
         return []
@@ -463,86 +527,254 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
         name=ctx.deployment or ctx.namespace,
     )
 
+    count = len(new_error_clusters)
+    if ctx.deploy_change:
+        title = f"Code regression after deploy — {count} new error pattern(s)"
+        explanation = (
+            f"{count} new error log pattern(s) appeared after deployment. "
+            + suspect_info
+            + " These patterns were not present in the baseline window."
+        )
+        fix = Fix(
+            description="Roll back the deployment to previous revision",
+            kind="rollback",
+            kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or 'DEPLOYMENT'}",
+            expected_improvement="Error rate should return to baseline levels",
+        )
+    else:
+        title = f"New error patterns in the analysis window — {count} pattern(s)"
+        explanation = (
+            f"{count} error log pattern(s) seen in the analysis window were not present in the "
+            "baseline. No rollout was found, so check load, dependencies and configuration."
+        )
+        fix = Fix(
+            description="Inspect the new error patterns in the logs",
+            kind="info",
+            kubectl_snippet=(
+                f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
+                "| grep -i 'error\\|exception'"
+            ),
+            expected_improvement="Identify the source of the new errors",
+        )
+
     return [Finding(
         id=_finding_id(),
-        title=f"Code regression after deploy — {len(new_error_clusters)} new error pattern(s)",
+        title=title,
         severity=Severity.HIGH,
         confidence=confidence,
         blast_radius=0.0,
         target=target,
         evidence=evidence,
-        explanation=(
-            f"{len(new_error_clusters)} new error log pattern(s) appeared after deployment. "
-            f"Most common: '{new_error_clusters[0].template[:100]}' ({new_error_clusters[0].count_after}x)."
-            + suspect_info
-        ),
-        fixes=[
-            Fix(
-                description="Roll back the deployment to previous revision",
-                kind="rollback",
-                kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or 'DEPLOYMENT'}",
-                expected_improvement="New error patterns should disappear",
-            ),
-        ],
+        explanation=explanation,
+        fixes=[fix],
         rule_id="code_regression",
     )]
 
 
+def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
+    """Errors with no usable baseline to compare against: report them, without calling them new.
+
+    This is the usual case after a rollout, because the previous pods and their logs are gone.
+    """
+    clusters = [
+        c for c in ctx.log_clusters
+        if not c.is_new and c.count_before == 0
+        and ERROR_PATTERN.search(c.template) and not NOT_AN_ERROR_PATTERN.search(c.template)
+    ]
+    total = sum(c.count_after - c.continuation_after for c in clusters)
+    if total < UNCOMPARED_ERROR_MIN_LINES:
+        return []
+    clusters.sort(key=lambda c: -c.count_after)
+    records = sum(
+        c.count_after - c.continuation_after for c in ctx.log_clusters
+        if c in clusters or not CONTINUATION_PATTERN.search(c.template)
+    )
+    share = total / records
+
+    explanation = (
+        f"{total} error line(s) ({share:.0%} of log lines) in {len(clusters)} pattern(s) were logged, for example "
+        f"'{clusters[0].template[:80]}'. There is no usable baseline for them, so it is unknown "
+        "whether they are new. "
+    )
+    change = ctx.deploy_change
+    if change:
+        explanation += (
+            f"A rollout from revision {change.from_revision} to {change.to_revision} was found; "
+            "check whether it introduced them."
+        )
+
+    return [Finding(
+        id=_finding_id(),
+        title="Errors in the logs with no baseline to compare",
+        severity=Severity.HIGH if change and share >= UNCOMPARED_ERROR_HIGH_SHARE else Severity.MEDIUM,
+        confidence=0.6,
+        blast_radius=0.0,
+        target=Target(
+            kind="Deployment", namespace=ctx.namespace, name=ctx.deployment or ctx.namespace,
+        ),
+        evidence=list(clusters[:3]),
+        explanation=explanation,
+        fixes=[
+            Fix(
+                description="Inspect the errors in the logs",
+                kind="info",
+                kubectl_snippet=(
+                    f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
+                    "| grep -i 'error\\|exception'"
+                ),
+                expected_improvement="Identify what is failing and since when",
+            ),
+        ],
+        rule_id="uncompared_errors",
+    )]
+
+
+def rule_container_unavailable(ctx: RcaContext) -> list[Finding]:
+    """A container that cannot start, or has failed for good, for any reason not covered above.
+
+    Pods in the same state for the same reason share one finding.
+    """
+    explained = {s.target.name for s in _config_events(ctx)}
+    causes: dict[tuple[str, ...], list[Signal]] = {}
+    for sig in ctx.signals_by_kind(SignalKind.CONTAINER_UNAVAILABLE):
+        if sig.target.name not in explained:
+            # The text up to the reason; what follows it can differ from pod to pod.
+            cause = tuple(sig.message.replace(sig.target.name, "").split(": ")[:2])
+            causes.setdefault(cause, []).append(sig)
+
+    findings = []
+    for signals in causes.values():
+        pod = signals[0].target.name
+        # The state alone ("ContainerCreating") does not say why; the latest event usually does.
+        # Warning events only: Normal ones (Pulled, Started) explain nothing.
+        events = [
+            s for s in _about(ctx.signals_by_kind(SignalKind.EVENT), pod) if s.severity != Severity.INFO
+        ]
+        latest = sorted(events, key=lambda s: s.ts)[-1:]
+        why = f" Latest event: {latest[0].message[:200]}" if latest else ""
+        findings.append(Finding(
+            id=_finding_id(),
+            title="Container cannot start or has failed",
+            severity=Severity.HIGH,
+            confidence=0.9,
+            blast_radius=0.0,
+            target=signals[0].target,
+            evidence=[*signals[:3], *latest],
+            explanation=f"{signals[0].message}.{_pod_list(signals)}{why}",
+            fixes=[
+                Fix(
+                    description="Read the container state and events",
+                    kind="info",
+                    kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {pod}",
+                    expected_improvement="Identify why the container is not running",
+                ),
+            ],
+            rule_id="container_unavailable",
+        ))
+    return findings
+
+
+def rule_service_endpoints(ctx: RcaContext) -> list[Finding]:
+    """Endpoints that are not ready when no pod-level problem explains it."""
+    pod_problems = (
+        SignalKind.PROBE_FAILURE, SignalKind.CRASH_LOOP, SignalKind.IMAGE_PULL_ERROR,
+        SignalKind.OOM_KILLED, SignalKind.PENDING_POD, SignalKind.CONTAINER_UNAVAILABLE,
+    )
+    if any(s.target.kind == "Pod" for kind in pod_problems for s in ctx.signals_by_kind(kind)):
+        return []
+
+    return [Finding(
+        id=_finding_id(),
+        title="Service endpoints not ready",
+        severity=Severity.HIGH,
+        confidence=0.8,
+        blast_radius=0.0,
+        target=sig.target,
+        evidence=[sig],
+        explanation=f"{sig.message}. No container problem was found that explains it.",
+        fixes=[
+            Fix(
+                description="List the Service endpoints",
+                kind="info",
+                kubectl_snippet=f"kubectl get endpoints -n {ctx.namespace} {sig.target.name}",
+                expected_improvement="Identify which pods are not ready",
+            ),
+        ],
+        rule_id="service_endpoints",
+    ) for sig in ctx.signals_by_kind(SignalKind.PROBE_FAILURE) if sig.target.kind == "Service"]
+
+
 def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
-    """WARN/slow latency patterns in logs → p95 regression."""
+    """A worse p95, a p95 above the configured threshold, or new slow-request log patterns."""
+    threshold_s = get_settings().latency_p95_threshold_s
     latency_clusters = [
         c for c in ctx.log_clusters
         if c.is_new and any(
             kw in c.template.lower()
-            for kw in ("slow", "latency", "p95", "p99", "warn", "timeout", "deadline")
+            for kw in ("slow", "latency", "p95", "p99", "timeout", "deadline")
         )
     ]
-    latency_reg = ctx.has_regression(SignalKind.LATENCY_P95.value)
-    prom_sigs = ctx.signals_by_kind(SignalKind.LATENCY_P95)
+    regression = ctx.has_regression(SignalKind.LATENCY_P95.value)
+    p95_sigs = sorted(
+        ctx.signals_by_kind(SignalKind.LATENCY_P95), key=lambda s: s.value or 0.0, reverse=True
+    )
+    peak_s = (p95_sigs[0].value or 0.0) if p95_sigs else 0.0
+    above_threshold = peak_s > threshold_s
 
-    if not latency_clusters and not prom_sigs and not latency_reg:
+    if not (latency_clusters or regression or above_threshold):
         return []
 
-    evidence: list = list(latency_clusters[:3]) + list(prom_sigs[:2])
+    evidence: list = list(latency_clusters[:3])
+    if regression or above_threshold:
+        evidence.extend(p95_sigs[:2])
     # Corroborate with log error rate signals that show slow request patterns
     log_sigs = [s for s in ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE)
                 if s.value and s.value > 0]
     evidence.extend(log_sigs[:1])
 
-    primary_cluster = latency_clusters[0] if latency_clusters else None
-    primary_sig = prom_sigs[0] if prom_sigs else None
-
     if not evidence:
         return []
+
+    if regression:
+        change = f"p95 rose from {regression.before_mean * 1000:.0f}ms to {regression.after_mean * 1000:.0f}ms"
+        title = f"Latency regression — {change}"
+        explanation = f"Request latency got worse: {change}. "
+    elif above_threshold:
+        title = f"High latency — p95 peaked at {peak_s * 1000:.0f}ms"
+        explanation = (
+            f"The p95 latency peaked at {peak_s * 1000:.0f}ms, above the "
+            f"{threshold_s * 1000:.0f}ms threshold. "
+        )
+    else:
+        title = "Slow-request patterns in logs"
+        explanation = ""
+    if latency_clusters:
+        explanation += (
+            f"{len(latency_clusters)} new slow-request log pattern(s) appeared, "
+            f"for example '{latency_clusters[0].template[:80]}'. "
+        )
 
     target = Target(
         kind="Deployment",
         namespace=ctx.namespace,
         name=ctx.deployment or ctx.namespace,
     )
+    if not ctx.deployment and (regression or above_threshold) and p95_sigs:
+        target = p95_sigs[0].target
 
     confidence = 0.75
     if latency_clusters:
         confidence = min(confidence + 0.05 * len(latency_clusters), 0.95)
 
-    sample = (
-        primary_cluster.template[:80] if primary_cluster
-        else (primary_sig.message[:80] if primary_sig else "latency spike detected")
-    )
-
     return [Finding(
         id=_finding_id(),
-        title="Latency spike — p95 regression detected in logs",
+        title=title,
         severity=Severity.HIGH,
         confidence=confidence,
         blast_radius=0.0,
         target=target,
         evidence=evidence,
-        explanation=(
-            f"Log patterns indicate p95 latency regression: '{sample}'. "
-            + (f"{len(latency_clusters)} new slow-request pattern(s) appeared. " if latency_clusters else "")
-            + "Profile the application to find the slow code path."
-        ),
+        explanation=explanation + "Profile the application to find the slow code path.",
         fixes=[
             Fix(
                 description="Check slow request patterns in logs",
@@ -558,26 +790,27 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
     )]
 
 
+def _config_events(ctx: RcaContext) -> list[Signal]:
+    return [
+        s for s in ctx.signals_by_kind(SignalKind.EVENT)
+        if s.severity != Severity.INFO and MISSING_CONFIG_PATTERN.search(s.message)
+    ]
+
+
 def rule_configmap_error(ctx: RcaContext) -> list[Finding]:
     """CreateContainerConfigError → missing or invalid ConfigMap/Secret mount."""
-    config_event_sigs = [
-        s for s in ctx.signals_by_kind(SignalKind.EVENT)
-        if any(kw in s.message for kw in (
-            "CreateContainerConfigError", "ConfigError",
-            "configmap", "secret", "MountVolume", "couldn't find key",
-        ))
-    ]
+    config_event_sigs = _config_events(ctx)
     crash_sigs = ctx.signals_by_kind(SignalKind.CRASH_LOOP)
 
     if not config_event_sigs:
         return []
 
     sig = config_event_sigs[0]
-    evidence: list = list(config_event_sigs[:3])
-    evidence.extend(crash_sigs[:1])
+    evidence: list = _about(config_event_sigs, sig.target.name)[:3]
+    evidence.extend(_about(crash_sigs, sig.target.name)[:1])
     # Corroborate with PENDING_POD signals
     pending_corr = ctx.signals_by_kind(SignalKind.PENDING_POD)
-    evidence.extend(pending_corr[:1])
+    evidence.extend(_about(pending_corr, sig.target.name)[:1])
 
     return [Finding(
         id=_finding_id(),
@@ -597,10 +830,7 @@ def rule_configmap_error(ctx: RcaContext) -> list[Finding]:
             Fix(
                 description="Check which ConfigMap/Secret is missing",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="Identify the exact missing resource",
             ),
             Fix(
@@ -622,13 +852,13 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
     # Detect via kube_api CRASH_LOOP signals with the [init:fail] marker
     crash_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.CRASH_LOOP)
-        if "[init:fail]" in s.message or "init" in s.message.lower()
+        if "[init:fail]" in s.message or "init container" in s.message.lower()
     ]
     # Detect via K8s events (BackOff on init container)
     init_event_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.EVENT)
         if any(kw.lower() in s.message.lower()
-               for kw in ("back-off", "backoff", "Init:", "init container"))
+               for kw in ("Init:", "init container"))
     ]
     kube_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.RESTART)
@@ -643,7 +873,7 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
     evidence: list = list(all_init_sigs[:3])
 
     # Corroborate with PENDING_POD signals
-    pending_sigs_corr = ctx.signals_by_kind(SignalKind.PENDING_POD)
+    pending_sigs_corr = _about(ctx.signals_by_kind(SignalKind.PENDING_POD), sig.target.name)
     evidence.extend(pending_sigs_corr[:1])
 
     error_clusters = [c for c in ctx.log_clusters if c.is_new]
@@ -668,19 +898,16 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
                 description="Check init container logs for failure reason",
                 kind="info",
                 kubectl_snippet=(
-                    f"kubectl logs -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'} "
-                    "-c init-checker --previous"
+                    f"kubectl logs -n {ctx.namespace} {sig.target.name} "
+                    + (f"-c {sig.target.container}" if sig.target.container else "--all-containers")
+                    + " --previous"
                 ),
                 expected_improvement="Identify exit code and error message",
             ),
             Fix(
                 description="Describe pod to see init container status",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="See init container exit code and events",
             ),
         ],
@@ -772,6 +999,9 @@ ALL_RULES = [
     rule_probe_failure,
     rule_pending_unschedulable,
     rule_code_regression,
+    rule_uncompared_errors,
+    rule_container_unavailable,
+    rule_service_endpoints,
     rule_network_latency,
     rule_configmap_error,
     rule_init_container_fail,

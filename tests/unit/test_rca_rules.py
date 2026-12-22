@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 
+import pytest
+
+from signalpilot.analysis.logs import cluster_logs
 from signalpilot.models import (
     CommitInfo,
     DeployChange,
@@ -21,15 +24,20 @@ from signalpilot.rca.rules import (
     _parse_mem,
     rule_code_regression,
     rule_configmap_error,
+    rule_container_unavailable,
     rule_cpu_throttled,
     rule_crash_loop,
     rule_image_pull_error,
     rule_init_container_fail,
+    rule_latency_spike,
     rule_network_latency,
     rule_oom_killed,
     rule_pending_unschedulable,
     rule_probe_failure,
+    rule_service_endpoints,
+    rule_uncompared_errors,
 )
+from signalpilot.rca.scoring import deduplicate
 
 T0 = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -182,7 +190,11 @@ class TestRuleImagePullError:
         assert findings[0].confidence >= 0.95
 
     def test_includes_rollback_fix(self):
-        ctx = make_ctx(signals=[make_sig(SignalKind.IMAGE_PULL_ERROR)])
+        dc = DeployChange(
+            deployment="api", namespace="ns",
+            from_revision="1", to_revision="2", deploy_time=T0,
+        )
+        ctx = make_ctx(signals=[make_sig(SignalKind.IMAGE_PULL_ERROR)], deploy_change=dc)
         finding = rule_image_pull_error(ctx)[0]
         assert any(f.kind == "rollback" for f in finding.fixes)
 
@@ -433,3 +445,327 @@ class TestRuleInitContainerFail:
         )
         finding = rule_init_container_fail(ctx)[0]
         assert cluster in finding.evidence
+
+
+class TestFindingsNameTheAffectedPod:
+    """Regressions found on a live cluster with many broken workloads in one namespace."""
+
+    def test_unschedulable_names_the_pod_the_scheduler_rejected(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="big-7d9f8b6c5-bbbbb"),
+            message="FailedScheduling: 0/1 nodes are available: 1 Insufficient cpu.",
+        )
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.PENDING_POD, name="other-7d9f8b6c5-aaaaa"),
+            make_sig(SignalKind.PENDING_POD, name="big-7d9f8b6c5-bbbbb"),
+            event,
+        ])
+        finding = rule_pending_unschedulable(ctx)[0]
+        assert finding.target.name == "big-7d9f8b6c5-bbbbb"
+        assert {e.target.name for e in finding.evidence} == {"big-7d9f8b6c5-bbbbb"}
+        assert any("set resources deployment/big -n ns " in (f.kubectl_snippet or "") for f in finding.fixes)
+
+    def test_probe_evidence_comes_from_the_failing_pod_only(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.PROBE_FAILURE, name="web-7d9f8b6c5-aaaaa"),
+            make_sig(SignalKind.PROBE_FAILURE, name="api-7d9f8b6c5-bbbbb"),
+            make_sig(SignalKind.LOG_ERROR_RATE, name="db-7d9f8b6c5-ccccc", value=1.0),
+        ])
+        finding = rule_probe_failure(ctx)[0]
+        assert {e.target.name for e in finding.evidence} == {"web-7d9f8b6c5-aaaaa"}
+
+    def test_cpu_throttling_names_the_most_throttled_pod(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CPU_THROTTLED, name="mild-7d9f8b6c5-aaaaa", value=0.54),
+            make_sig(SignalKind.CPU_THROTTLED, name="hot-7d9f8b6c5-bbbbb", value=0.99),
+        ])
+        finding = rule_cpu_throttled(ctx)[0]
+        assert finding.target.name == "hot-7d9f8b6c5-bbbbb"
+        assert {e.target.name for e in finding.evidence} == {"hot-7d9f8b6c5-bbbbb"}
+        assert "deployment hot -n ns " in finding.fixes[0].kubectl_snippet
+
+    def test_oom_command_targets_the_whole_workload_name_and_namespace(self):
+        ctx = make_ctx(signals=[make_sig(SignalKind.OOM_KILLED, name="sp-test-oom-75cb794fd5-9twrm")])
+        snippet = rule_oom_killed(ctx)[0].fixes[0].kubectl_snippet
+        assert snippet.startswith("kubectl set resources deployment sp-test-oom -n ns -c app ")
+
+    def test_crash_loop_commands_carry_the_namespace(self):
+        ctx = make_ctx(signals=[make_sig(SignalKind.CRASH_LOOP, name="api-7d9f8b6c5-aaaaa")])
+        snippet = rule_crash_loop(ctx)[0].fixes[0].kubectl_snippet
+        assert snippet == "kubectl logs -n ns api-7d9f8b6c5-aaaaa -c app --previous"
+
+    def test_a_backoff_event_without_an_init_container_is_not_an_init_failure(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="api-pod-abc"),
+            message="BackOff: Back-off restarting failed container app in pod api-pod-abc",
+        )
+        assert rule_init_container_fail(make_ctx(signals=[event])) == []
+
+    def test_init_failure_commands_name_the_failing_pod_and_container(self):
+        signal = Signal(
+            type="signal", ts=T0, source=SignalSource.KUBE_API,
+            kind=SignalKind.CRASH_LOOP, severity=Severity.CRITICAL,
+            target=Target(kind="Pod", namespace="ns", name="pod-abc", container="wait-for-db"),
+            message="Init container wait-for-db failed (exit_code=1, reason=Error) [init:fail]",
+        )
+        snippets = [f.kubectl_snippet for f in rule_init_container_fail(make_ctx(signals=[signal]))[0].fixes]
+        assert snippets == [
+            "kubectl logs -n ns pod-abc -c wait-for-db --previous",
+            "kubectl describe pod -n ns pod-abc",
+        ]
+
+    def test_latency_finding_names_the_workload_that_is_slow(self):
+        slow = Signal(
+            type="signal", ts=T0, source=SignalSource.PROMETHEUS,
+            kind=SignalKind.LATENCY_P95, severity=Severity.HIGH,
+            target=Target(kind="Deployment", namespace="ns", name="checkout"),
+            value=30.0, message="Latency p95: 30000ms",
+        )
+        assert rule_latency_spike(make_ctx(signals=[slow]))[0].target.name == "checkout"
+
+
+class TestRuleUncomparedErrors:
+    """Errors seen with no usable baseline are reported without calling them a regression."""
+
+    def _cluster(self, count: int, before: int = 0, is_new: bool = False, template: str = "ERROR order is None"):
+        return LogCluster(
+            fingerprint="1", template=template, count_before=before, count_after=count, is_new=is_new,
+        )
+
+    def test_reports_errors_that_could_not_be_compared(self):
+        finding = rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287)], deployment="api"))[0]
+        assert finding.rule_id == "uncompared_errors"
+        assert finding.severity == Severity.MEDIUM
+        assert finding.target.name == "api"
+        assert "287 error line(s)" in finding.explanation
+        assert "100% of log lines" in finding.explanation
+        assert [f.kind for f in finding.fixes] == ["info"]
+
+    def test_is_high_and_names_the_rollout_when_one_was_found(self):
+        change = DeployChange(
+            deployment="api", namespace="ns", from_revision="3", to_revision="4", deploy_time=T0,
+        )
+        ctx = make_ctx(log_clusters=[self._cluster(287)], deploy_change=change, deployment="api")
+        finding = rule_uncompared_errors(ctx)[0]
+        assert finding.severity == Severity.HIGH
+        assert "revision 3 to 4" in finding.explanation
+        assert all(f.kind != "rollback" for f in finding.fixes)
+
+    def test_silent_for_a_few_stray_errors(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(9)])) == []
+
+    def test_silent_for_errors_that_were_already_in_the_baseline(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287, before=200)])) == []
+
+    def test_silent_when_the_errors_are_already_reported_as_new(self):
+        assert rule_uncompared_errors(make_ctx(log_clusters=[self._cluster(287, is_new=True)])) == []
+
+    def test_silent_for_lines_that_are_not_errors(self):
+        cluster = self._cluster(287, template="INFO request served")
+        assert rule_uncompared_errors(make_ctx(log_clusters=[cluster])) == []
+
+
+def _service_sig(name: str = "api-svc") -> Signal:
+    return Signal(
+        type="signal", ts=T0, source=SignalSource.KUBE_API,
+        kind=SignalKind.PROBE_FAILURE, severity=Severity.HIGH,
+        target=Target(kind="Service", namespace="ns", name=name),
+        value=2.0, message=f"Endpoint {name}: 2 not-ready address(es)",
+    )
+
+
+class TestRuleContainerUnavailable:
+    def test_pods_stuck_for_the_same_reason_share_one_finding(self):
+        message = "Container app cannot start: CreateContainerConfigError: image will run as root (pod: {})"
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name=pod, msg=message.format(pod))
+            for pod in ("a-pod", "b-pod")
+        ])
+        findings = rule_container_unavailable(ctx)
+        assert [f.target.name for f in findings] == ["a-pod"]
+        assert "CreateContainerConfigError" in findings[0].explanation
+        assert "2 pods: a-pod, b-pod" in findings[0].explanation
+        assert findings[0].severity == Severity.HIGH
+        assert findings[0].fixes[0].kubectl_snippet == "kubectl describe pod -n ns a-pod"
+
+    def test_different_reasons_get_their_own_findings(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod", msg="Pod a-pod failed: Evicted"),
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="b-pod", msg="Pod b-pod failed: Evicted"),
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="c-pod", msg="Container app failed: Error (exit code 1)"),
+        ])
+        assert [f.target.name for f in rule_container_unavailable(ctx)] == ["a-pod", "c-pod"]
+
+    def test_the_pod_already_explained_by_a_missing_configmap_is_not_repeated(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="a-pod"),
+            message='FailedMount: configmap "settings" not found',
+        )
+        ctx = make_ctx(signals=[make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod"), event])
+        assert rule_container_unavailable(ctx) == []
+
+
+class TestServiceSignals:
+    def test_a_service_is_never_reported_as_a_pod_with_a_failing_probe(self):
+        assert rule_probe_failure(make_ctx(signals=[_service_sig()])) == []
+
+    def test_not_ready_endpoints_are_reported_when_nothing_else_explains_them(self):
+        finding = rule_service_endpoints(make_ctx(signals=[_service_sig()]))[0]
+        assert finding.target.kind == "Service"
+        assert finding.fixes[0].kubectl_snippet == "kubectl get endpoints -n ns api-svc"
+
+    def test_not_ready_endpoints_are_not_repeated_beside_a_container_problem(self):
+        ctx = make_ctx(signals=[_service_sig(), make_sig(SignalKind.CRASH_LOOP)])
+        assert rule_service_endpoints(ctx) == []
+
+
+@pytest.mark.parametrize("pod", ["kafka-broker-2", "node-exporter-x7k2p", "single-pod"])
+def test_commands_never_guess_a_deployment_for_pods_of_other_workloads(pod):
+    ctx = make_ctx(signals=[make_sig(SignalKind.OOM_KILLED, name=pod)])
+    assert " deployment DEPLOYMENT -n ns " in rule_oom_killed(ctx)[0].fixes[0].kubectl_snippet
+
+
+@pytest.mark.parametrize(
+    ("rule", "kind"),
+    [(rule_image_pull_error, SignalKind.IMAGE_PULL_ERROR), (rule_init_container_fail, SignalKind.CRASH_LOOP)],
+)
+def test_evidence_never_comes_from_another_pod(rule, kind):
+    ctx = make_ctx(signals=[
+        make_sig(kind, name="mine", msg="x [init:fail]"),
+        make_sig(SignalKind.PENDING_POD, name="other"),
+        make_sig(SignalKind.PROBE_FAILURE, name="other"),
+    ])
+    assert {e.target.name for e in rule(ctx)[0].evidence} == {"mine"}
+
+
+def _event(pod: str, message: str) -> Signal:
+    return Signal(
+        type="signal", ts=T0, source=SignalSource.EVENTS,
+        kind=SignalKind.EVENT, severity=Severity.HIGH,
+        target=Target(kind="Pod", namespace="ns", name=pod),
+        message=message,
+    )
+
+
+def test_a_failed_mount_of_something_else_is_not_called_a_missing_configmap():
+    event = _event("a-pod", 'FailedMount: MountVolume.SetUp failed for volume "v" : hostPath type check failed')
+    assert rule_configmap_error(make_ctx(signals=[event])) == []
+
+
+def test_missing_configmap_keeps_to_the_evidence_of_its_own_pod():
+    event = _event("a-pod", 'FailedMount: configmap "settings" not found')
+    finding = rule_configmap_error(make_ctx(signals=[
+        event,
+        make_sig(SignalKind.CRASH_LOOP, name="other-pod"),
+        make_sig(SignalKind.PENDING_POD, name="third-pod"),
+    ]))[0]
+    assert finding.evidence == [event]
+    assert finding.fixes[0].kubectl_snippet == "kubectl describe pod -n ns a-pod"
+
+
+def test_every_pod_that_cannot_pull_its_image_is_named():
+    finding = rule_image_pull_error(make_ctx(signals=[
+        make_sig(SignalKind.IMAGE_PULL_ERROR, name=pod) for pod in ("a-pod", "b-pod", "c-pod")
+    ]))[0]
+    assert "3 pods: a-pod, b-pod, c-pod" in finding.explanation
+
+
+def test_a_stuck_container_is_explained_by_the_latest_event_of_its_pod():
+    event = _event("a-pod", "FailedMount: hostPath type check failed")
+    finding = rule_container_unavailable(make_ctx(signals=[
+        make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod", msg="Container app cannot start: ContainerCreating"),
+        event,
+        _event("other-pod", "BackOff: something else"),
+        _event("a-pod", "Pulled: image already present").model_copy(update={"severity": Severity.INFO}),
+    ]))[0]
+    assert "FailedMount: hostPath type check failed" in finding.explanation
+    assert finding.evidence[-1] == event
+
+
+@pytest.mark.parametrize("message", [
+    "Created: Created container configmap-reload",
+    'Failed: Failed to pull image "acme/secret-manager": rpc error: code = NotFound desc = not found',
+])
+def test_a_name_containing_configmap_or_secret_is_not_a_missing_one(message):
+    assert rule_configmap_error(make_ctx(signals=[_event("a-pod", message)])) == []
+
+
+@pytest.mark.parametrize("message", [
+    'Failed: Error: configmap "settings" not found',
+    'FailedMount: MountVolume.SetUp failed for volume "v" : secret "tls" not found',
+    "Failed: Error: couldn't find key url in ConfigMap ns/settings",
+])
+def test_kubelet_missing_config_messages_are_recognised(message):
+    assert rule_configmap_error(make_ctx(signals=[_event("a-pod", message)]))
+
+
+def test_a_normal_event_is_never_a_missing_configmap():
+    event = _event("a-pod", 'configmap "settings" not found').model_copy(update={"severity": Severity.INFO})
+    assert rule_configmap_error(make_ctx(signals=[event])) == []
+
+
+def _errors(count: int, template: str) -> LogCluster:
+    return LogCluster(fingerprint=template, template=template, count_before=0, count_after=count, is_new=False)
+
+
+ROLLOUT = DeployChange(deployment="api", namespace="ns", from_revision="3", to_revision="4", deploy_time=T0)
+
+
+def test_lines_that_only_mention_an_error_field_are_not_errors():
+    clusters = [_errors(40, 'level=info msg="sync done" error=nil'), _errors(30, "DEBUG error handler registered")]
+    assert rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT)) == []
+
+
+def test_a_small_share_of_errors_after_a_rollout_does_not_fail_the_gate():
+    clusters = [_errors(10, "ERROR timeout calling db"), _errors(3990, "INFO request served")]
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.MEDIUM
+
+
+def test_pods_failing_for_two_reasons_keep_both_findings():
+    findings = rule_container_unavailable(make_ctx(signals=[
+        make_sig(SignalKind.CONTAINER_UNAVAILABLE, name=pod, msg=f"Container {c} cannot start: {reason}")
+        .model_copy(update={"target": Target(kind="Pod", namespace="ns", name=pod, container=c)})
+        for pod, c, reason in (
+            ("a-pod", "x", "RunContainerError"),
+            ("a-pod", "y", "CreateContainerError"),
+            ("b-pod", "y", "CreateContainerError"),
+        )
+    ]))
+    kept = deduplicate(findings)
+    assert len(kept) == 2
+    assert any("b-pod" in f.explanation for f in kept)
+
+
+@pytest.mark.parametrize("frames", [
+    ["at <*>", "java.lang.IllegalStateException: no order", "Caused by: java.io.IOException", "... <*> more"],
+    ["Traceback (most recent call last):", 'File <*> line <*> in handle'],
+])
+def test_stack_traces_do_not_hide_that_every_request_fails(frames):
+    clusters = [_errors(100, "ERROR request failed")] + [_errors(1000, frame) for frame in frames]
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.HIGH
+    assert "100% of log lines" in finding.explanation
+
+
+def test_python_tracebacks_do_not_hide_that_every_request_fails():
+    frames = "".join(
+        f'  File "/app/layer{n}.py", line {n}, in handle{n}\n    return next_{n}(order)\n           ^^^^^^^^^^^^^\n'
+        for n in range(25)
+    )
+    request = (
+        "ERROR: Exception in ASGI application\nTraceback (most recent call last):\n"
+        f"{frames}ValueError: order is None\n"
+    )
+    # No baseline to compare with, as after a rollout: nothing can be called new.
+    logs = request * 40
+    clusters = cluster_logs("", logs, incomplete_after_logs=logs)
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.HIGH
+    assert "continuation_after" not in clusters[0].model_dump()

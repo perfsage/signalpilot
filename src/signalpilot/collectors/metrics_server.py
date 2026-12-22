@@ -30,6 +30,8 @@ def _parse_cpu(cpu_str: str) -> float:
         return float(cpu_str[:-1])
     if cpu_str.endswith("n"):
         return float(cpu_str[:-1]) / 1_000_000
+    if cpu_str.endswith("u"):
+        return float(cpu_str[:-1]) / 1_000
     # K8s decimal SI suffixes on core counts (e.g. limits cpu 1000 canonicalized as "1k")
     for suffix, mult in (
         ("k", 1_000),
@@ -118,6 +120,7 @@ class MetricsServerCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         custom_api, core_api = self._get_apis()
         selector = pod_selector or resolve_pod_selector(

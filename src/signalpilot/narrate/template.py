@@ -36,6 +36,12 @@ def generate_narrative(analysis: Analysis) -> str:
             f"at {dc.deploy_time.strftime('%Y-%m-%d %H:%M UTC')} "
             f"(revision {dc.from_revision or '?'} → {dc.to_revision}).{img_str}"
         )
+    elif analysis.window:
+        parts.append(
+            f"Analysis of namespace '{analysis.namespace}' for the window "
+            f"{analysis.window.start.strftime('%Y-%m-%d %H:%M')} → "
+            f"{analysis.window.end.strftime('%Y-%m-%d %H:%M UTC')}."
+        )
     else:
         parts.append(
             f"Analysis of namespace '{analysis.namespace}' completed at "
@@ -44,7 +50,11 @@ def generate_narrative(analysis: Analysis) -> str:
 
     # Para 2: summary
     if not analysis.findings:
-        parts.append("No significant issues detected. The deployment appears healthy.")
+        parts.append(
+            "No significant issues detected in the analysis window."
+            if analysis.window
+            else "No significant issues detected. The deployment appears healthy."
+        )
         return "\n\n".join(parts)
 
     crit = sum(1 for f in analysis.findings if f.severity == Severity.CRITICAL)

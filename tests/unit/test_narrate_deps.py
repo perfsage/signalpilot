@@ -1,9 +1,9 @@
+from datetime import datetime, timezone
 from unittest.mock import patch
 
+from signalpilot.models import Analysis
 from signalpilot.narrate.deps import llm_deps_available, llm_install_hint
 from signalpilot.narrate.llm import polish_narrative
-from signalpilot.models import Analysis
-from datetime import datetime, timezone
 
 
 def test_llm_install_hint():

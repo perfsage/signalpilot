@@ -123,6 +123,22 @@ Fail the pipeline when HIGH+ findings appear:
 signalpilot gate my-namespace --deployment my-app --junit-xml results.xml
 ```
 
+### Analyse a load-test window
+
+Point SignalPilot at the minutes your load test ran. It compares them with the same length of time just before, and tells you which sources could see that window:
+
+```bash
+signalpilot analyze shop -d checkout --window 2026-12-22T14:00:00Z..2026-12-22T14:30:00Z
+signalpilot analyze shop --window now-30m..now --format json        # machine-readable, for CI and tools
+signalpilot gate shop -d checkout --window now-30m..now --junit-xml sp.xml
+```
+
+With `--deployment`, Prometheus queries select pods by the `pod` label (`pod=~"<deployment>-.*"`). Application metrics (`http_requests_total` or `requests_total`, and the request-duration histograms) need that label; without it they cannot be scoped to one deployment, so they are left out and the report says so.
+
+Prometheus basic auth can be put in the URL (`http://user:password@host:9090`); it is never shown back. Percent-encode special characters in the password (`/` as `%2F`, `?` as `%3F`, `#` as `%23`). To change or remove stored credentials, tick "Clear stored Prometheus credentials" in the dashboard settings, or replace the whole URL with `signalpilot config set prometheus-url http://host:9090`.
+
+Times can be RFC 3339 with an offset, epoch seconds or milliseconds, `now`, or `now-30m`. Windows that ended more than 5 minutes ago need Prometheus. The JSON contract is documented in [`docs/JSON_OUTPUT.md`](docs/JSON_OUTPUT.md).
+
 ### More commands you’ll actually use
 
 ```bash

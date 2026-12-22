@@ -102,6 +102,49 @@ class TestDiffEnv:
         assert _diff_env(prev, curr) == {}
 
 
+def test_a_reused_replica_set_is_dated_by_its_pods() -> None:
+    """A rollback reuses an old ReplicaSet, whose creation time is not when it went live."""
+    data = load("replicasets.json")
+    current = max(data["items"], key=lambda rs: int(rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"]))
+    current["metadata"]["annotations"]["deployment.kubernetes.io/revision-history"] = "1"
+    current["spec"]["selector"] = {"match_labels": {"app": "api-server", "pod-template-hash": "abc"}}
+    pods = ns({"items": [
+        {"metadata": {"creation_timestamp": "2024-06-02T09:00:05Z"}},
+        {"metadata": {"creation_timestamp": "2024-06-02T09:00:00Z"}},
+    ]})
+    with patch("signalpilot.collectors.deploy._load_kube_config"), \
+         patch("signalpilot.collectors.deploy.client") as mock_client:
+        mock_client.AppsV1Api.return_value = _make_apis(data)
+        mock_client.CoreV1Api.return_value.list_namespaced_pod.return_value = pods
+        result = get_deploy_change("default", "api-server", settings=None)
+
+    assert result.deploy_time.isoformat() == "2024-06-02T09:00:00+00:00"
+    mock_client.CoreV1Api.return_value.list_namespaced_pod.assert_called_once_with(
+        namespace="default", label_selector="app=api-server,pod-template-hash=abc"
+    )
+
+
+def test_replaced_pods_do_not_move_an_old_rollback_to_today() -> None:
+    """A node drain recreates every pod; the Deployment still says when the rollout finished."""
+    data = load("replicasets.json")
+    current = max(data["items"], key=lambda rs: int(rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"]))
+    current["metadata"]["annotations"]["deployment.kubernetes.io/revision-history"] = "1"
+    current["spec"]["selector"] = {"match_labels": {"app": "api-server"}}
+    apps = _make_apis(data)
+    apps.read_namespaced_deployment.return_value = ns({"status": {"conditions": [
+        {"type": "Progressing", "last_update_time": "2024-03-01T08:00:00Z"},
+    ]}})
+    with patch("signalpilot.collectors.deploy._load_kube_config"), \
+         patch("signalpilot.collectors.deploy.client") as mock_client:
+        mock_client.AppsV1Api.return_value = apps
+        mock_client.CoreV1Api.return_value.list_namespaced_pod.return_value = ns(
+            {"items": [{"metadata": {"creation_timestamp": "2024-06-20T10:00:00Z"}}]}
+        )
+        result = get_deploy_change("default", "api-server", settings=None)
+
+    assert result.deploy_time.isoformat() == "2024-03-01T08:00:00+00:00"
+
+
 class TestGetDeployChange:
     def _call(self, rs_data: dict) -> DeployChange | None:
         mock_apps = _make_apis(rs_data)

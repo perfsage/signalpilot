@@ -13,6 +13,10 @@ from signalpilot.models import Analysis, Severity
 from signalpilot.storage.database import connect, init_db
 
 
+class StoredAnalysisError(RuntimeError):
+    """A persisted analysis exists but cannot be turned back into an Analysis."""
+
+
 @dataclass
 class AnalysisRecord:
     """Lightweight index entry for listing saved analyses."""
@@ -101,6 +105,31 @@ class AnalysisStore:
             return Analysis.model_validate_json(row["analysis_json"])
         except Exception:
             return None
+
+    def load_strict(self, analysis_id: str) -> Optional[Analysis]:
+        """Like ``load``, but raise instead of hiding an unreadable stored analysis.
+
+        Returns None only when nothing is stored under *analysis_id*.
+        """
+        with connect(self._data_dir) as conn:
+            row = conn.execute(
+                "SELECT analysis_json FROM analyses WHERE id = ?", (analysis_id,)
+            ).fetchone()
+        run_dir = self._artifacts / analysis_id
+        json_path = run_dir / "analysis.json"
+        if not row and not json_path.exists():
+            if (run_dir / "report.html").exists():
+                raise StoredAnalysisError(
+                    f"Stored analysis '{analysis_id}' cannot be loaded: {json_path} is missing"
+                )
+            return None
+        try:
+            payload = row["analysis_json"] if row else json_path.read_text(encoding="utf-8")
+            return Analysis.model_validate_json(payload)
+        except (OSError, ValueError) as exc:
+            raise StoredAnalysisError(
+                f"Stored analysis '{analysis_id}' cannot be loaded: {str(exc)[:300]}"
+            ) from exc
 
     def load_html(self, analysis_id: str) -> Optional[str]:
         with connect(self._data_dir) as conn:

@@ -5,8 +5,6 @@ from __future__ import annotations
 import inspect
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from signalpilot.analysis.options import AnalysisOptions
 from signalpilot.analysis.pipeline import AnalysisPipeline, ProgressEvent
 

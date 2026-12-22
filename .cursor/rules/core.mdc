@@ -19,7 +19,8 @@ globs:
 
 ## Python / testing
 - Python 3.12+, strict typing, `from __future__ import annotations`; pydantic `model_copy(update=...)`
-- `Signal.type = "signal"`; collectors return `[]` on failure; `redact_secrets()` on all log text
+- Test env: strip ANSI in CLI assertions (typer forces colour on GitHub Actions); `ruff check src tests` must be clean (CI gate)
+- `Signal.type = "signal"`; collectors return `[]` when unavailable, except Prometheus query failures raise; `redact_secrets()` on all log text
 - Unit: fixtures in `tests/fixtures/k8s/` + `type="signal"`; e2e skips without cluster; use `freezegun`
 
 ## K8s
@@ -37,11 +38,29 @@ globs:
 - Reports from disk + LRU 50; `/analyze/stream?deployment=__all__` batch; settings persist LLM/prom/git
 - `run_all_deployments()` / `signalpilot size`; LLM optional via `narrate/deps.py`
 
+## Window analysis (1.1)
+- `analysis/window.py`: parse/validate `TimeWindow`, step, `peak_per_series`; `analysis/window_collect.py`: source selection, coverage, minimum data rule; `AnalysisPipeline._execute_window` shares `_finish` with deploy mode
+- Current-state sources (`kube_api`, `metrics_server`, `cadvisor`, `network`) only when the window ended within `snapshot_tolerance_s` (300 s); historical windows need Prometheus
+- Every collector `collect()` accepts `until_ts`; logs use `collect_window()` (timestamp split); regressions compare baseline vs window
+- Usage errors exit 2 and name flag + raw value; analysis/gate failures exit 1
+
+## JSON contract
+- `--format json`: stdout is only the `perfsage.signalpilot.analysis/1.0` envelope (`report/json_envelope.py`); human text and errors to stderr; see `docs/JSON_OUTPUT.md`
+- Additive fields keep the schema id; removals or meaning changes bump it. `--json-out` stays the raw `Analysis`
+
+## Prometheus collector
+- Reads `data.result`; transport, HTTP, `status != success`, non-JSON or missing result raise `PrometheusQueryError` (registry marks degraded)
+- Configured URL: never fall back; failure goes to `registry.unavailable` (degraded)
+- Flat baseline: regression if delta > `regression_min_delta`; only increases are regressions
+- Range mode when `since_ts` and `until_ts` are set: one signal per sample (zeros kept) at sample time, NaN/Inf dropped; step `max(15, ceil(span/600))`, rate `max(4*step, 60)` s
+- Tests use real-shaped API payloads; all queries are deployment-scoped with `-d`; error ratio uses `or 0 * total`
+
 ## HTML report
+- Autoescape is on (`autoescape=True`); never add `|safe` to cluster-derived values. Dashboard JS: no `innerHTML`; serve stored reports only by re-rendering JSON. Rich output: wrap dynamic text in `rich.markup.escape`
 - `report.html.j2` + `html.py` filters; navy `#0D1F3C` / cream `#F4F1ED`; logo via `brand.logo_data_uri()` only
 
 ## Packaging
-- `install.sh` upgrades pip/setuptools/wheel; PyPI `perfsage-signalpilot`; tag `> v1.0.0`; version `hatch-vcs`
+- `install.sh` upgrades pip/setuptools/wheel; PyPI `perfsage-signalpilot`; tag `> v1.0.0`; static version in `pyproject.toml` and `__init__.py` (`test_version.py`)
 - krew = PyInstaller (`collect_all` polars/pyarrow/kubernetes/drain3/ruptures/uvicorn/typer + report assets)
 - `release.yml` `v*.*.*`: pypi → binaries → krew-manifest → krew-index-pr → github-release
 

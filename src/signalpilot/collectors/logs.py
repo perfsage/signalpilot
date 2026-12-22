@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
 from kubernetes import client
+from kubernetes.client.exceptions import ApiException
 
+from signalpilot.analysis.window import TimeWindow
 from signalpilot.collectors.base import BaseCollector
 from signalpilot.collectors.kube_api import _load_kube_config
 from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
@@ -22,6 +27,10 @@ from signalpilot.models import (
 _ERROR_RE = re.compile(
     r"(?i)(error|exception|fatal|critical|panic|traceback)"
 )
+# Log API answers that only mean "this container has no logs to give": 400 waiting to start /
+# no previous instance, 404 pod or container gone.
+_NO_LOGS_STATUSES = frozenset({400, 404})
+
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization:\s*\w+\s+)[^\s\r\n]+"
 )
@@ -98,6 +107,8 @@ def _read_pod_log_safe(
     container_name: str,
     tail_lines: int,
     previous: bool = False,
+    since_seconds: Optional[int] = None,
+    timestamps: bool = False,
 ) -> str:
     """Read pod log, falling back to insecure API on x509 errors."""
     kwargs = dict(
@@ -108,6 +119,10 @@ def _read_pod_log_safe(
     )
     if previous:
         kwargs["previous"] = True
+    if since_seconds is not None:
+        kwargs["since_seconds"] = since_seconds
+    if timestamps:
+        kwargs["timestamps"] = True
 
     try:
         return _decode_log(api.read_namespaced_pod_log(**kwargs) or "")
@@ -121,6 +136,85 @@ def _read_pod_log_safe(
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     return _decode_log(insecure_api.read_namespaced_pod_log(**kwargs) or "")
+
+
+def _describe(exc: Exception) -> str:
+    """An API error as one line: status and server message, without headers or raw body."""
+    if not isinstance(exc, ApiException):
+        return str(exc)
+    try:
+        message = json.loads(exc.body)["message"]
+    except (TypeError, ValueError, KeyError):
+        message = exc.reason
+    return f"HTTP {exc.status}: {message}"
+
+
+def _is_unexpected(exc: Exception) -> bool:
+    """Anything but an ordinary "no logs for this container" answer (e.g. 401, 403, 5xx)."""
+    return not (isinstance(exc, ApiException) and exc.status in _NO_LOGS_STATUSES)
+
+
+def _restart_count(pod: client.V1Pod, container_name: str) -> int:
+    statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
+    return next((s.restart_count or 0 for s in statuses if s.name == container_name), 0)
+
+
+def _reaches_back_to(lines: list[str], start: datetime, tail_lines: int) -> bool:
+    """True if the tail cap was not hit, or the earliest timestamped line is at or before *start*."""
+    if len(lines) < tail_lines:
+        return True
+    for line in lines:
+        try:
+            ts = datetime.fromisoformat(line.partition(" ")[0])
+        except ValueError:
+            continue
+        return (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)) <= start
+    return False
+
+
+def _split_timestamped(
+    lines: list[str], baseline: TimeWindow, window: TimeWindow
+) -> tuple[list[str], list[str]]:
+    """Split ``timestamps=True`` log lines into baseline and window lines.
+
+    Lines without a parseable timestamp stay with the line before them.
+    """
+    before: list[str] = []
+    during: list[str] = []
+    bucket: Optional[list[str]] = None
+    for line in lines:
+        stamp, _, message = line.partition(" ")
+        try:
+            ts = datetime.fromisoformat(stamp)
+        except ValueError:
+            if bucket is not None:
+                bucket.append(line)
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if baseline.start <= ts < baseline.end:
+            bucket = before
+        elif window.contains(ts):
+            bucket = during
+        else:
+            bucket = None
+        if bucket is not None:
+            bucket.append(message)
+    return before, during
+
+
+@dataclass(frozen=True)
+class WindowLogs:
+    """Container logs for a window analysis, split at the window start."""
+
+    baseline_text: str
+    window_text: str
+    signals: list[Signal]
+    truncated: bool
+    failures: list[str]
+    degraded: bool = False
+    # Window lines from containers whose logs do not reach back to the baseline start
+    incomplete_window_text: str = ""
 
 
 class LogsCollector(BaseCollector):
@@ -260,6 +354,7 @@ class LogsCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         now = datetime.now(timezone.utc)
         signals: list[Signal] = []
@@ -319,6 +414,98 @@ class LogsCollector(BaseCollector):
             "current": "\n".join(current_parts),
             "previous": "\n".join(previous_parts),
         }, signals
+
+    def collect_window(
+        self,
+        namespace: str,
+        deployment: Optional[str],
+        pod_selector: Optional[PodSelector],
+        baseline: TimeWindow,
+        window: TimeWindow,
+        now: datetime,
+    ) -> WindowLogs:
+        """Read logs since the baseline start and split them at the window start."""
+        api = self._get_api()
+        pod_list = self._list_pods(namespace, deployment, pod_selector)
+        since_seconds = max(1, math.ceil((now - baseline.start).total_seconds()))
+        baseline_parts: list[str] = []
+        window_parts: list[str] = []
+        incomplete_parts: list[str] = []
+        signals: list[Signal] = []
+        failures: list[str] = []
+        truncated = False
+        unexpected_failure = False
+        attempted = unreadable = 0
+        for pod in pod_list.items:
+            pod_name = pod.metadata.name
+            containers = pod.spec.containers if (pod.spec and pod.spec.containers) else []
+            for container in containers:
+                attempted += 1
+                try:
+                    raw = _read_pod_log_safe(
+                        api,
+                        self._insecure_api,
+                        pod_name,
+                        namespace,
+                        container.name,
+                        self._tail_lines,
+                        since_seconds=since_seconds,
+                        timestamps=True,
+                    )
+                except Exception as exc:
+                    failures.append(f"{pod_name}/{container.name}: {_describe(exc)}")
+                    unreadable += 1
+                    unexpected_failure = unexpected_failure or _is_unexpected(exc)
+                    continue
+                reads = [raw.splitlines()]
+                previous_missing = False
+                if _restart_count(pod, container.name) > 0:
+                    try:
+                        previous = _read_pod_log_safe(
+                            api,
+                            self._insecure_api,
+                            pod_name,
+                            namespace,
+                            container.name,
+                            self._tail_lines,
+                            previous=True,
+                            since_seconds=since_seconds,
+                            timestamps=True,
+                        )
+                    except Exception as exc:
+                        failures.append(f"{pod_name}/{container.name} (previous): {_describe(exc)}")
+                        unexpected_failure = unexpected_failure or _is_unexpected(exc)
+                        previous_missing = True
+                    else:
+                        reads.insert(0, previous.splitlines())
+                before: list[str] = []
+                during: list[str] = []
+                for lines in reads:
+                    truncated = truncated or len(lines) >= self._tail_lines
+                    earlier, later = _split_timestamped(lines, baseline, window)
+                    before.extend(earlier)
+                    during.extend(later)
+                if before:
+                    baseline_parts.append(redact_secrets("\n".join(before)))
+                if during:
+                    text = redact_secrets("\n".join(during))
+                    window_parts.append(text)
+                    if previous_missing or not all(
+                        _reaches_back_to(lines, baseline.start, self._tail_lines) for lines in reads
+                    ):
+                        incomplete_parts.append(text)
+                    signals.append(
+                        self._signal_for_log(pod_name, namespace, container.name, text, window.end)
+                    )
+        return WindowLogs(
+            baseline_text="\n".join(baseline_parts),
+            window_text="\n".join(window_parts),
+            incomplete_window_text="\n".join(incomplete_parts),
+            signals=signals,
+            truncated=truncated,
+            failures=failures,
+            degraded=unexpected_failure or (attempted > 0 and unreadable == attempted),
+        )
 
     def signals_from_raw(self, raw: dict[str, str], namespace: str) -> list[Signal]:
         """Build log error-rate signals from already-fetched raw log text."""

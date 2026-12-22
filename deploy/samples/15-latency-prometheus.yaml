@@ -32,10 +32,8 @@ data:
                         "# HELP http_request_duration_seconds HTTP latency histogram",
                         "# TYPE http_request_duration_seconds histogram",
                     ]
-                    cumulative = 0
                     for b in sorted(_buckets):
-                        cumulative += _buckets[b]
-                        lines.append(f'http_request_duration_seconds_bucket{{le="{b}"}} {cumulative}')
+                        lines.append(f'http_request_duration_seconds_bucket{{le="{b}"}} {_buckets[b]}')
                     lines.append(f'http_request_duration_seconds_bucket{{le="+Inf"}} {_count}')
                     lines.append(f"http_request_duration_seconds_sum {_sum:.4f}")
                     lines.append(f"http_request_duration_seconds_count {_count}")

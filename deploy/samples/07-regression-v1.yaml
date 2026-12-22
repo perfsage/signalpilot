@@ -25,16 +25,18 @@ spec:
       containers:
       - name: app
         image: python:3.11-slim
-        command: ["python3", "-c", "
-import http.server, time
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b'ok')
-    def log_message(self, *args): pass
-http.server.HTTPServer(('', 8080), H).serve_forever()
-"]
+        command:
+        - python3
+        - -c
+        - |
+          import http.server, time
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b'ok')
+              def log_message(self, *args): pass
+          http.server.HTTPServer(('', 8080), H).serve_forever()
         ports:
         - containerPort: 8080
         resources:

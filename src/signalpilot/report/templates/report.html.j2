@@ -222,6 +222,10 @@ body {
   margin-top: .35rem;
 }
 
+/* ── WINDOW COVERAGE ───────────────────────────────────────────────────── */
+.coverage-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .5rem; }
+.coverage-table th, .coverage-table td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--border); }
+
 /* ── NARRATIVE ──────────────────────────────────────────────────────────── */
 .narrative-card {
   background: var(--surface);
@@ -815,7 +819,7 @@ body {
     <div class="alert-body">
       <div class="alert-label healthy">System Healthy</div>
       <div class="alert-headline">No significant issues detected</div>
-      <div class="alert-desc">All signals analysed — this deployment appears healthy across all monitored dimensions.</div>
+      <div class="alert-desc">{% if analysis.window %}No findings in the analysis window from the sources listed below.{% else %}All signals analysed — this deployment appears healthy across all monitored dimensions.{% endif %}</div>
     </div>
   </div>
   {% endif %}
@@ -848,6 +852,36 @@ body {
       <div class="kpi-label">Data Sources</div>
     </div>
   </div>
+
+  {% if analysis.window %}
+  <div class="section-heading" id="window">🕒 Analysis Window</div>
+  <div class="summary-panel">
+    <div class="summary-panel-header">
+      {{ analysis.window.start.strftime('%Y-%m-%d %H:%M:%S') }} → {{ analysis.window.end.strftime('%Y-%m-%d %H:%M:%S') }} UTC
+      · baseline {{ analysis.window.baseline_start.strftime('%H:%M:%S') }} → {{ analysis.window.baseline_end.strftime('%H:%M:%S') }}
+      · step {{ analysis.window.step_s }}s{% if analysis.run_id %} · run {{ analysis.run_id }}{% endif %}
+    </div>
+    <table class="coverage-table">
+      <tr><th>Source</th><th>Coverage</th><th>Detail</th></tr>
+      {% for c in analysis.source_coverage %}
+      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
+
+  {% set limited = analysis.source_coverage | selectattr('status', 'in', ['partial', 'failed']) | list %}
+  {% if limited and not analysis.window %}
+  <div class="section-heading" id="coverage">⚠️ Coverage Notes</div>
+  <div class="summary-panel">
+    <table class="coverage-table">
+      <tr><th>Source</th><th>Coverage</th><th>Detail</th></tr>
+      {% for c in limited %}
+      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
 
   {# Executive summary — structured, scannable (not a wall of text) #}
   <div class="section-heading" id="summary">📋 Executive Summary</div>
@@ -1005,7 +1039,7 @@ body {
   {% if not findings %}
   <div class="healthy-card">
     <div class="healthy-icon">✅</div>
-    <div class="healthy-title">Deployment Healthy</div>
+    <div class="healthy-title">{% if analysis.window %}No Findings In This Window{% else %}Deployment Healthy{% endif %}</div>
     <div class="healthy-desc">No significant anomalies found across {{ analysis.sources_used | length }} data source(s). Keep monitoring.</div>
   </div>
   {% else %}

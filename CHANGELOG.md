@@ -2,6 +2,57 @@
 
 All notable changes to PerfSage SignalPilot are documented here.
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- **Window analysis.** `signalpilot analyze` and `signalpilot gate` accept `--window START..END`, `--baseline-window` and `--run-id`. Analyse a load test, an alert or an incident instead of only the latest deploy. Each analysis reports which sources could see the window (`source_coverage`).
+- **`--format json`.** A versioned envelope (`perfsage.signalpilot.analysis/1.0`) on stdout for CI and integrations; see `docs/JSON_OUTPUT.md`.
+- Shared analysis pipeline for the CLI and the web dashboard, with SQLite-backed persistent reports, settings and live progress.
+- `signalpilot size` sizing recommendations, and batch analysis of every deployment in a namespace (`--all-deployments`).
+- Standalone `kubectl-signalpilot` binaries and a krew manifest.
+
+### Fixed
+
+- **Prometheus signals were never collected.** The collector read `result` from the wrong level of the API response, so p95/p99 latency, error rate, CPU throttling and memory from Prometheus were always empty.
+- CPU throttle ratio now divides throttled CFS periods by all periods (1.0 divided throttled seconds by periods).
+- HTTP error rate is aggregated per pod, so the 5xx / total division returns data.
+- Findings name the affected pod. Every `Pending` pod used to count as unschedulable and every not-ready pod as a probe failure, so those findings could point at a pod that was crash looping or pulling its image. CPU throttling now reports the most throttled pod, a latency finding names the slow workload, and a plain back-off event is no longer reported as an init container failure.
+- Suggested `kubectl` commands include the namespace and the real workload, pod and container names.
+  A deployment name is taken from a pod name only when it has the ReplicaSet form; other pods get a placeholder.
+- Containers that cannot start are reported with the reason (`CreateContainerConfigError`, `RunContainerError`, `InvalidImageName`, a failing or unpullable init container, or still creating 5 minutes after the pod last moved on), and failed pods with their exit code. Native sidecars stopped with their pod, or running again after a restart, are not init failures. A failed pod is left out once another pod of the same owner is ready or succeeded, or when it failed before the analysed period (one hour without a window).
+- Not-ready Service endpoints are reported as such, not as a failing pod probe, and only when no container problem explains them.
+- A missing ConfigMap or Secret is reported only from a Warning event that says so, not from any mention of the words, and not for other failed mounts. Image-pull findings name every affected pod, and evidence comes from the pod in the finding.
+- Window analysis reports errors that have no baseline to compare against (usual after a rollout, when the old pods are gone) instead of "No significant issues". They are not called new or a regression. They are HIGH only after a rollout and when at least 5% of log lines are errors (stack traces aside); lines below error level are not counted.
+- A rollback or re-deploy of an earlier template is now seen as a rollout: it is dated by the pods, not by the reused ReplicaSet.
+- metrics-server CPU readings in microcores (`465u`) no longer fail the whole source.
+- Unreadable container logs are reported as one line each, without API headers and raw response bodies.
+- Sample scenarios: the regression v1 deployment and the load generator run, and the latency app exports a correct histogram.
+
+### Security
+
+- The HTML report (also served by the dashboard) now escapes all values. In 1.0, resource names, log templates, event messages and explanations were inserted as raw HTML. The dashboard now re-renders a saved report from its stored analysis instead of serving the saved HTML, so reports saved by earlier versions are escaped too (the "generated" time shown is the render time). HTML files already on disk are not rewritten.
+- Dashboard scripts build the page with text nodes, so error messages, warnings and resource names are never parsed as HTML.
+
+### Changed
+
+- In window analysis without a rollout, findings and the narrative refer to the analysis window, and no rollback is suggested. Log patterns are not marked new when the baseline logs are empty, or when they appear only in containers whose baseline was cut off by the tail limit. Image pull errors suggest a rollback only when a rollout was found.
+- A flat non-zero baseline also needs `regression_min_pct_change` before an increase counts as a regression.
+- Application metrics without a `pod` label, which cannot be scoped to `--deployment`, are reported as a coverage note.
+- Credentials in the Prometheus URL are sent as basic auth and no longer appear in errors, logs, reports, `config show` or the settings API. The dashboard settings can clear stored credentials. A URL whose credentials cannot be told apart (an `@` outside the host) is redacted entirely and cannot be saved; percent-encode special characters in the password.\n- Partial and failed source coverage is printed on the console and shown in the HTML report, with or without `--window`.\n- The check for application metrics without a `pod` label can no longer fail the Prometheus collection.
+- A container with no logs to give (waiting to start, image pull failure) no longer marks the analysis as degraded.
+- Range queries keep zero samples, and a flat baseline now counts as a regression when the increase exceeds a per-metric minimum (`regression_min_delta`), so a rise from no errors is reported.
+- Error-rate and latency queries are scoped to `--deployment`.
+- Events that started before or continue after the window are kept when they overlap it.
+- Restarted containers' previous logs are included in window analysis.
+- `--format json` never emits NaN or Infinity: it exits 1 and names the offending field. Out-of-range `--window` values are usage errors (exit 2).
+- Error messages and finding text are printed literally on the console instead of being read as Rich markup.
+- A configured Prometheus URL is never silently replaced by auto-discovered addresses. If it is unreachable, the analysis is degraded and says why.
+- `latency_spike` no longer fires just because latency data exists; it needs a worse p95, a p95 above `latency_p95_threshold_s` or new slow-request log patterns. Improvements are no longer reported as regressions.
+- A Prometheus query failure now raises a clear error and marks the analysis as degraded instead of being ignored. `signalpilot gate` fails on degraded analyses, as it already did for other sources.
+
+[1.1.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.1.0
+
 ## [1.0.0] - 2026-06-17
 
 ### Added

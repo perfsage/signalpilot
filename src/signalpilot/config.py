@@ -18,6 +18,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from signalpilot.models import Severity
 from signalpilot.storage.config_store import UserConfig, load_user_config
 
+# Smallest increase that matters over a flat baseline, per metric (also the floor for pct_change)
+DEFAULT_REGRESSION_MIN_DELTA: dict[str, float] = {
+    "error_rate": 0.01,
+    "cpu_throttled": 0.05,
+    "latency_p95": 0.05,
+    "latency_p99": 0.05,
+    "dns_latency": 0.05,
+    "cpu_usage": 10.0,  # millicores
+    "mem_usage": 10.0 * 1024 * 1024,  # bytes
+    "mem_working_set": 10.0 * 1024 * 1024,  # bytes
+    "log_error_rate": 10.0,  # error lines
+    "tcp_retransmit": 10.0,
+    "psi_pressure": 5.0,
+}
+
 
 class Settings(BaseSettings):
     """Runtime configuration for SignalPilot.
@@ -43,6 +58,11 @@ class Settings(BaseSettings):
     # Regression detection thresholds
     regression_z_score_threshold: float = 2.0
     regression_min_pct_change: float = 0.20
+    # Overrides for DEFAULT_REGRESSION_MIN_DELTA; metrics not listed keep their default
+    regression_min_delta: dict[str, float] = Field(default_factory=dict)
+
+    # RCA: a p95 above this is reported as high latency even without a baseline
+    latency_p95_threshold_s: float = 1.0
 
     # Log analysis
     log_tail_lines: int = 5000
@@ -81,6 +101,9 @@ class Settings(BaseSettings):
     # Web server
     max_concurrent_analyses: int = 2
     collector_concurrency: int = 4
+
+    # Window analysis: current-state sources are used only for windows that ended this recently
+    snapshot_tolerance_s: int = 300
 
     # Network deep-dive
     deep_network_timeout_s: int = 30

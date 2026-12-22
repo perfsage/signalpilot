@@ -14,8 +14,6 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-logger = logging.getLogger(__name__)
-
 from signalpilot.models import (
     Analysis,
     DeployChange,
@@ -26,6 +24,8 @@ from signalpilot.models import (
 from signalpilot.rca.rules import ALL_RULES, RcaContext
 from signalpilot.rca.scoring import rank_findings
 from signalpilot.topology import TopologyBuilder
+
+logger = logging.getLogger(__name__)
 
 
 class RcaEngine:

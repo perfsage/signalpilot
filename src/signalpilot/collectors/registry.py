@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from signalpilot.collectors.base import BaseCollector
-
-logger = logging.getLogger(__name__)
 from signalpilot.collectors.cadvisor import CAdvisorCollector
 from signalpilot.collectors.events import EventsCollector
 from signalpilot.collectors.kube_api import KubeApiCollector
@@ -19,6 +17,8 @@ from signalpilot.collectors.network import NetworkCollector
 from signalpilot.collectors.prometheus import PrometheusCollector
 from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
 from signalpilot.models import Signal
+
+logger = logging.getLogger(__name__)
 
 _CORE_COLLECTORS = frozenset({"kube_api", "events"})
 
@@ -33,6 +33,8 @@ class CollectionResult:
     errors: list[str] = field(default_factory=list)
     succeeded: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    # Limitations worth reporting that are not failures: source name -> notes
+    notes: dict[str, list[str]] = field(default_factory=dict)
 
 
 class InsufficientDataError(RuntimeError):
@@ -45,10 +47,17 @@ class CollectorRegistry:
     def __init__(self, settings=None) -> None:
         self._settings = settings
         self._collectors: list[BaseCollector] = []
+        # Sources the operator configured that could not be reached: name -> reason
+        self.unavailable: dict[str, str] = {}
+        self.prometheus_tried_urls: list[str] = []
 
     def register(self, collector: BaseCollector) -> None:
         """Add *collector* to the registry unconditionally."""
         self._collectors.append(collector)
+
+    def registered_names(self) -> list[str]:
+        """Names of registered collectors, without re-probing availability."""
+        return [c.name for c in self._collectors]
 
     def register_defaults(self, *, include_logs: bool = True) -> None:
         """Instantiate all built-in collectors and register available ones."""
@@ -66,8 +75,14 @@ class CollectorRegistry:
         _core = {"KubeApiCollector", "EventsCollector"}
         for collector in candidates:
             try:
-                if collector.is_available():
+                available = collector.is_available()
+                if available:
                     self._collectors.append(collector)
+                if isinstance(collector, PrometheusCollector):
+                    self.prometheus_tried_urls = collector.tried_urls
+                    if not available and collector.unavailable_reason:
+                        self.unavailable[collector.name] = collector.unavailable_reason
+                        logger.warning(collector.unavailable_reason)
             except Exception as exc:
                 cname = type(collector).__name__
                 if cname in _core:
@@ -85,16 +100,19 @@ class CollectorRegistry:
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         *,
+        until_ts: Optional[float] = None,
         require_core: bool = True,
         pod_selector: Optional[PodSelector] = None,
         on_collector_done: Optional[CollectorDoneCallback] = None,
+        exclude: frozenset[str] = frozenset(),
     ) -> CollectionResult:
-        """Run all registered collectors and return combined signals + health."""
+        """Run registered collectors (minus *exclude*) and return combined signals + health."""
         result = CollectionResult()
         selector = pod_selector or resolve_pod_selector(
             namespace, deployment, settings=self._settings
         )
-        total = len(self._collectors)
+        selected = [c for c in self._collectors if c.name not in exclude]
+        total = len(selected)
         done_count = 0
 
         def _run_collector(collector: BaseCollector) -> tuple[str, list[Signal] | None, str | None]:
@@ -104,6 +122,7 @@ class CollectorRegistry:
                     namespace=namespace,
                     deployment=deployment,
                     since_ts=since_ts,
+                    until_ts=until_ts,
                     pod_selector=selector,
                 )
                 return name, batch, None
@@ -114,7 +133,7 @@ class CollectorRegistry:
         workers = max(1, min(workers, total or 1))
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_run_collector, c): c for c in self._collectors}
+            futures = {pool.submit(_run_collector, c): c for c in selected}
             for future in as_completed(futures):
                 name, batch, err = future.result()
                 done_count += 1
@@ -130,8 +149,17 @@ class CollectorRegistry:
                     result.signals.extend(batch or [])
                     result.succeeded.append(name)
 
+        for collector in selected:
+            if isinstance(collector, PrometheusCollector) and collector.notes:
+                result.notes[collector.name] = list(collector.notes)
+
+        for name, reason in self.unavailable.items():
+            if name not in exclude:
+                result.errors.append(f"{name}: {reason}")
+                result.failed.append(name)
+
         if require_core:
-            core_registered = [c.name for c in self._collectors if c.name in _CORE_COLLECTORS]
+            core_registered = [c.name for c in selected if c.name in _CORE_COLLECTORS]
             core_succeeded = [n for n in result.succeeded if n in _CORE_COLLECTORS]
             core_failed = [n for n in result.failed if n in _CORE_COLLECTORS]
 

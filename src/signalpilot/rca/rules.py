@@ -106,6 +106,29 @@ def _workload(ctx: RcaContext, pod_name: str) -> str:
     return match.group(1) if match else "DEPLOYMENT"
 
 
+def _scope(ctx: RcaContext) -> Target:
+    """The deployment under analysis, else the namespace; never a Deployment named after the namespace."""
+    if ctx.deployment:
+        return Target(kind="Deployment", namespace=ctx.namespace, name=ctx.deployment)
+    return Target(kind="Namespace", namespace=ctx.namespace, name=ctx.namespace)
+
+
+def _logs_snippet(ctx: RcaContext, grep: str) -> str:
+    """Read the logs of the deployment, else of the pod that logged errors, else of every pod."""
+    if ctx.deployment:
+        return f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment} | grep -i '{grep}'"
+    pods = [
+        s.target.name for s in ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE)
+        if s.target.kind == "Pod" and s.value and s.value > 0
+    ]
+    if pods:
+        return f"kubectl logs -n {ctx.namespace} {pods[0]} --all-containers | grep -i '{grep}'"
+    return (
+        f"for p in $(kubectl get pods -n {ctx.namespace} -o name); do "
+        f"kubectl logs -n {ctx.namespace} $p --all-containers --prefix; done | grep -i '{grep}'"
+    )
+
+
 def _about(signals: list[Signal], pod_name: str) -> list[Signal]:
     return [s for s in signals if s.target.name == pod_name]
 
@@ -521,11 +544,7 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
     if ctx.deploy_change and ctx.deploy_change.git and ctx.deploy_change.git.suspect_commits:
         confidence = min(confidence + 0.10, 1.0)
 
-    target = Target(
-        kind="Deployment",
-        namespace=ctx.namespace,
-        name=ctx.deployment or ctx.namespace,
-    )
+    target = _scope(ctx)
 
     count = len(new_error_clusters)
     if ctx.deploy_change:
@@ -538,7 +557,10 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
         fix = Fix(
             description="Roll back the deployment to previous revision",
             kind="rollback",
-            kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or 'DEPLOYMENT'}",
+            kubectl_snippet=(
+                f"kubectl rollout undo deployment/{ctx.deployment or ctx.deploy_change.deployment} "
+                f"-n {ctx.namespace}"
+            ),
             expected_improvement="Error rate should return to baseline levels",
         )
     else:
@@ -550,10 +572,7 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
         fix = Fix(
             description="Inspect the new error patterns in the logs",
             kind="info",
-            kubectl_snippet=(
-                f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
-                "| grep -i 'error\\|exception'"
-            ),
+            kubectl_snippet=_logs_snippet(ctx, "error\\|exception"),
             expected_improvement="Identify the source of the new errors",
         )
 
@@ -609,19 +628,14 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
         severity=Severity.HIGH if change and share >= UNCOMPARED_ERROR_HIGH_SHARE else Severity.MEDIUM,
         confidence=0.6,
         blast_radius=0.0,
-        target=Target(
-            kind="Deployment", namespace=ctx.namespace, name=ctx.deployment or ctx.namespace,
-        ),
+        target=_scope(ctx),
         evidence=list(clusters[:3]),
         explanation=explanation,
         fixes=[
             Fix(
                 description="Inspect the errors in the logs",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
-                    "| grep -i 'error\\|exception'"
-                ),
+                kubectl_snippet=_logs_snippet(ctx, "error\\|exception"),
                 expected_improvement="Identify what is failing and since when",
             ),
         ],
@@ -754,11 +768,7 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
             f"for example '{latency_clusters[0].template[:80]}'. "
         )
 
-    target = Target(
-        kind="Deployment",
-        namespace=ctx.namespace,
-        name=ctx.deployment or ctx.namespace,
-    )
+    target = _scope(ctx)
     if not ctx.deployment and (regression or above_threshold) and p95_sigs:
         target = p95_sigs[0].target
 
@@ -779,10 +789,7 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
             Fix(
                 description="Check slow request patterns in logs",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl logs -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'} | grep -i 'slow\\|warn\\|latency'"
-                ),
+                kubectl_snippet=_logs_snippet(ctx, "slow\\|warn\\|latency"),
                 expected_improvement="Identify which requests are slow and why",
             ),
         ],

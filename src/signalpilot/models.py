@@ -227,6 +227,24 @@ class RegressionWindow(BaseModel):
     is_regression: bool
 
 
+class AnalysisWindow(BaseModel):
+    """Time range of a window analysis (UTC)."""
+
+    start: datetime
+    end: datetime
+    baseline_start: datetime
+    baseline_end: datetime
+    step_s: int = Field(ge=1)
+
+
+class SourceCoverage(BaseModel):
+    """How much of the requested window a signal source could describe."""
+
+    source: str
+    status: Literal["ok", "partial", "skipped", "failed"]
+    detail: str = ""
+
+
 class Analysis(BaseModel):
     """Top-level RCA analysis result combining all signal sources and findings."""
 
@@ -247,3 +265,6 @@ class Analysis(BaseModel):
     degraded: bool = False
     ai_polished: bool = False
     duration_s: Optional[float] = None
+    run_id: Optional[str] = None
+    window: Optional[AnalysisWindow] = None
+    source_coverage: list[SourceCoverage] = Field(default_factory=list)

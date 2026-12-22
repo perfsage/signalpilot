@@ -213,7 +213,22 @@ class TestAccumulator:
         assert any(s.kind == SignalKind.OOM_KILLED and s.target.name == "api-new" for s in evidence.signals)
         peaks = {s.target.name: s.value for s in evidence.signals if s.kind == SignalKind.MEM_USAGE}
         assert peaks == {f"api-{n}": 199.0 for n in range(10)}
-        assert not any("limit" in f for f in evidence.failures)
+        assert not any("signal limit" in f for f in evidence.failures)
+        assert any("sample history limit" in f for f in evidence.failures)
+
+    def test_spent_history_keeps_the_first_reading_and_says_so(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from signalpilot.analysis import loadtest
+
+        monkeypatch.setattr(loadtest, "MAX_SAMPLE_HISTORY", 0)
+        acc = SampleAccumulator(interval_s=5, max_log_bytes=1_000)
+        for minutes, restarts in ((-5, 3.0), (5, 6.0), (10, 9.0)):
+            at = NOW + timedelta(minutes=minutes)
+            acc.add(SampleBatch(signals=[sig(SignalKind.RESTART, "api-x", value=restarts, ts=at)],
+                                logs={}, failures=[]), read_at=at)
+        cut = acc.evidence(cutoff=NOW)
+        assert [(s.kind, s.value) for s in cut.signals] == [(SignalKind.RESTART, 3.0)]
+        assert [(s.kind, s.value) for s in acc.evidence().signals] == [(SignalKind.RESTART, 9.0)]
+        assert any("sample history limit" in f for f in cut.failures)
 
     def test_sampling_covers_the_window_only_if_it_began_before_the_end(self) -> None:
         empty = SampledEvidence(signals=[], logs={}, samples=0, interval_s=10, failures=[])
@@ -462,7 +477,13 @@ class TestManager:
         assert analyse.done.wait(5)
         samples = analyse.options[0].samples
         assert samples is not None and samples.samples >= calls + 2
-        assert analyse.options[0].window == TimeWindow(NOW, NOW + timedelta(minutes=9, seconds=30))
+        window = TimeWindow(NOW, NOW + timedelta(minutes=9, seconds=30))
+        assert analyse.options[0].window == window
+        last = sig(SignalKind.OOM_KILLED, "api-last", ts=NOW + timedelta(minutes=10))
+        merged = merge_samples(
+            collection(), SampledEvidence(**{**samples.__dict__, "signals": [last]}), window, "shop"
+        )
+        assert any(s.target.name == "api-last" for s in merged.rca_signals), "the cutoff, not window.end, decides"
 
     def test_an_earlier_explicit_end_uses_only_readings_up_to_it(self) -> None:
         clock, analyse = Clock(), Recorder()

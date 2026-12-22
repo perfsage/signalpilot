@@ -80,6 +80,13 @@ class TestRedactSecrets:
             ('"x-api-key":"sk-live-0123456789"', "sk-live-0123456789"),
             ("access_key=AKIAABCDEFGH", "AKIAABCDEFGH"),
             ("passwd hunter2secret", "hunter2secret"),
+            ('login with password "hunter2hunter2" failed', "hunter2hunter2"),
+            ("using token 'eyJhbGciOiJIUzI1NiJ9.x.y'", "eyJhbGciOiJIUzI1NiJ9"),
+            ('Bearer token "abcdefghijklmnop"', "abcdefghijklmnop"),
+            ("export API_KEY 'sk-live-0123456789'", "sk-live-0123456789"),
+            ('token \\"abcdefghijk\\"', "abcdefghijk"),
+            ('password  "doublespace1"', "doublespace1"),
+            ('token\t"tabbed123456"', "tabbed123456"),
         ],
     )
     def test_quoted_and_punctuated_values_are_redacted(self, raw: str, leak: str):

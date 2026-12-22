@@ -168,7 +168,8 @@ def merge_samples(
     state_keys = {_state_key(s) for s in rca if s.source != SignalSource.EVENTS}
     event_keys = {event_key(s) for s in rca if s.source == SignalSource.EVENTS}
     pods_only_sampled: set[str] = set()
-    late = window.end + timedelta(seconds=samples.interval_s)
+    # Server-clock cutoff of the run when known; window.end is the producer's clock.
+    late = samples.cutoff or window.end + timedelta(seconds=samples.interval_s)
     for sampled in samples.signals:
         if sampled.source.value in SNAPSHOT_SOURCES and sampled.ts > late:
             continue  # read after the run ended (an earlier explicit end): not evidence for it

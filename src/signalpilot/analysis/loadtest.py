@@ -44,7 +44,7 @@ PEAK_KINDS = frozenset({
 MAX_SAMPLED_SIGNALS = 50_000
 # Readings kept beyond the first of each series (state changes, new peaks); once spent, the
 # newest reading replaces the last kept one, so only the precision of an earlier end degrades.
-MAX_SAMPLE_HISTORY = 200_000
+MAX_SAMPLE_HISTORY = 50_000
 
 RunState = Literal["running", "analysing", "done", "failed"]
 
@@ -78,6 +78,8 @@ class SampledEvidence:
     interval_s: float
     failures: list[str]
     first_sample: Optional[datetime] = None
+    # Server time up to which readings count for the run; None means up to window end + interval.
+    cutoff: Optional[datetime] = None
 
     def covers(self, window: TimeWindow) -> bool:
         """True when sampling began before the window ended (late readings say nothing about it)."""
@@ -127,6 +129,7 @@ class SampleAccumulator:
         self._failures: list[str] = []
         self._dropped_logs = False
         self._dropped_signals = False
+        self._history_full = False
 
     def add(self, batch: SampleBatch, read_at: Optional[datetime] = None) -> None:
         """Store one reading; *read_at* is when it was taken (now when not given)."""
@@ -186,10 +189,12 @@ class SampleAccumulator:
             last.value, last.severity, last.message
         ):
             return
-        if self._history < MAX_SAMPLE_HISTORY:
+        if self._history < MAX_SAMPLE_HISTORY or len(history) == 1:
+            # The first reading of a series is never replaced: an earlier end may need it.
             self._history += 1
             history.append((at, signal))
         else:
+            self._history_full = True
             history[-1] = (at, signal)
 
     def evidence(self, cutoff: Optional[datetime] = None) -> SampledEvidence:
@@ -200,6 +205,11 @@ class SampleAccumulator:
                 failures.append(f"sampled logs reached the {self._max_log_bytes}-byte limit")
             if self._dropped_signals:
                 failures.append(f"sampled signals reached the {MAX_SAMPLED_SIGNALS}-signal limit")
+            if self._history_full:
+                failures.append(
+                    f"sample history limit ({MAX_SAMPLE_HISTORY} readings) reached; "
+                    "readings near an earlier end are approximate"
+                )
             reads = [at for at in self._reads if cutoff is None or at <= cutoff]
             signals: list[Signal] = []
             for history in (*self._states.values(), *self._peaks.values()):
@@ -213,6 +223,7 @@ class SampleAccumulator:
                 interval_s=self._interval_s,
                 failures=failures,
                 first_sample=min(reads) if reads else None,
+                cutoff=cutoff,
             )
 
 

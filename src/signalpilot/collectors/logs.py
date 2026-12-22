@@ -37,8 +37,9 @@ _AUTH_HEADER_RE = re.compile(
 _SECRET_KV_RE = re.compile(
     # key=value, key: value and JSON / quoted forms ("password": "...", escaped \"password\":\"...\")
     r"(?i)((?:\\?[\"'])?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)(?:\\?[\"'])?)"
-    # after a plain space only bare values: secret "db-credentials" not found names, not leaks
-    r"(\s*[=:]\s*|\s+(?![\"'\\]))"
+    r"(\s*[=:]\s*|\s+)"
+    # Kubernetes names a missing Secret like this; the name is not the secret
+    r"(?!\"[a-z0-9.-]+\" not found)"
     r"(?:\\\"(?:[^\"\\\r\n]|\\[^\"\r\n])*\\\""  # \"value\" inside escaped JSON
     r"|\"(?:[^\"\\\r\n]|\\.)*\""  # "value"
     r"|'[^'\r\n]*'"  # 'value'

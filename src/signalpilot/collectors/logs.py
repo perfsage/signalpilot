@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
 from kubernetes import client
 
+from signalpilot.analysis.window import TimeWindow
 from signalpilot.collectors.base import BaseCollector
 from signalpilot.collectors.kube_api import _load_kube_config
 from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
@@ -98,6 +101,8 @@ def _read_pod_log_safe(
     container_name: str,
     tail_lines: int,
     previous: bool = False,
+    since_seconds: Optional[int] = None,
+    timestamps: bool = False,
 ) -> str:
     """Read pod log, falling back to insecure API on x509 errors."""
     kwargs = dict(
@@ -108,6 +113,10 @@ def _read_pod_log_safe(
     )
     if previous:
         kwargs["previous"] = True
+    if since_seconds is not None:
+        kwargs["since_seconds"] = since_seconds
+    if timestamps:
+        kwargs["timestamps"] = True
 
     try:
         return _decode_log(api.read_namespaced_pod_log(**kwargs) or "")
@@ -121,6 +130,48 @@ def _read_pod_log_safe(
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     return _decode_log(insecure_api.read_namespaced_pod_log(**kwargs) or "")
+
+
+def _split_timestamped(
+    lines: list[str], baseline: TimeWindow, window: TimeWindow
+) -> tuple[list[str], list[str]]:
+    """Split ``timestamps=True`` log lines into baseline and window lines.
+
+    Lines without a parseable timestamp stay with the line before them.
+    """
+    before: list[str] = []
+    during: list[str] = []
+    bucket: Optional[list[str]] = None
+    for line in lines:
+        stamp, _, message = line.partition(" ")
+        try:
+            ts = datetime.fromisoformat(stamp)
+        except ValueError:
+            if bucket is not None:
+                bucket.append(line)
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if baseline.start <= ts < baseline.end:
+            bucket = before
+        elif window.contains(ts):
+            bucket = during
+        else:
+            bucket = None
+        if bucket is not None:
+            bucket.append(message)
+    return before, during
+
+
+@dataclass(frozen=True)
+class WindowLogs:
+    """Container logs for a window analysis, split at the window start."""
+
+    baseline_text: str
+    window_text: str
+    signals: list[Signal]
+    truncated: bool
+    failures: list[str]
 
 
 class LogsCollector(BaseCollector):
@@ -320,6 +371,61 @@ class LogsCollector(BaseCollector):
             "current": "\n".join(current_parts),
             "previous": "\n".join(previous_parts),
         }, signals
+
+    def collect_window(
+        self,
+        namespace: str,
+        deployment: Optional[str],
+        pod_selector: Optional[PodSelector],
+        baseline: TimeWindow,
+        window: TimeWindow,
+        now: datetime,
+    ) -> WindowLogs:
+        """Read logs since the baseline start and split them at the window start."""
+        api = self._get_api()
+        pod_list = self._list_pods(namespace, deployment, pod_selector)
+        since_seconds = max(1, math.ceil((now - baseline.start).total_seconds()))
+        baseline_parts: list[str] = []
+        window_parts: list[str] = []
+        signals: list[Signal] = []
+        failures: list[str] = []
+        truncated = False
+        for pod in pod_list.items:
+            pod_name = pod.metadata.name
+            containers = pod.spec.containers if (pod.spec and pod.spec.containers) else []
+            for container in containers:
+                try:
+                    raw = _read_pod_log_safe(
+                        api,
+                        self._insecure_api,
+                        pod_name,
+                        namespace,
+                        container.name,
+                        self._tail_lines,
+                        since_seconds=since_seconds,
+                        timestamps=True,
+                    )
+                except Exception as exc:
+                    failures.append(f"{pod_name}/{container.name}: {exc}")
+                    continue
+                lines = raw.splitlines()
+                truncated = truncated or len(lines) >= self._tail_lines
+                before, during = _split_timestamped(lines, baseline, window)
+                if before:
+                    baseline_parts.append(redact_secrets("\n".join(before)))
+                if during:
+                    text = redact_secrets("\n".join(during))
+                    window_parts.append(text)
+                    signals.append(
+                        self._signal_for_log(pod_name, namespace, container.name, text, window.end)
+                    )
+        return WindowLogs(
+            baseline_text="\n".join(baseline_parts),
+            window_text="\n".join(window_parts),
+            signals=signals,
+            truncated=truncated,
+            failures=failures,
+        )
 
     def signals_from_raw(self, raw: dict[str, str], namespace: str) -> list[Signal]:
         """Build log error-rate signals from already-fetched raw log text."""

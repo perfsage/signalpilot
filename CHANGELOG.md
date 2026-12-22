@@ -17,6 +17,11 @@ All notable changes to PerfSage SignalPilot are documented here.
 - **Prometheus signals were never collected.** The collector read `result` from the wrong level of the API response, so p95/p99 latency, error rate, CPU throttling and memory from Prometheus were always empty.
 - CPU throttle ratio now divides throttled CFS periods by all periods (1.0 divided throttled seconds by periods).
 - HTTP error rate is aggregated per pod, so the 5xx / total division returns data.
+- Findings name the affected pod. Every `Pending` pod used to count as unschedulable and every not-ready pod as a probe failure, so those findings could point at a pod that was crash looping or pulling its image. CPU throttling now reports the most throttled pod, a latency finding names the slow workload, and a plain back-off event is no longer reported as an init container failure.
+- Suggested `kubectl` commands include the namespace and the real workload, pod and container names.
+- metrics-server CPU readings in microcores (`465u`) no longer fail the whole source.
+- Unreadable container logs are reported as one line each, without API headers and raw response bodies.
+- Sample scenarios: the regression v1 deployment and the load generator run, and the latency app exports a correct histogram.
 
 ### Security
 

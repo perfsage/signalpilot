@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
+from kubernetes.client.exceptions import ApiException
+
 from signalpilot.analysis.window import TimeWindow
 from signalpilot.collectors.logs import LogsCollector
 from tests.unit.conftest_k8s import ns
@@ -56,6 +58,17 @@ def test_read_failure_is_recorded_not_raised() -> None:
     out = collector.collect_window("shop", None, MagicMock(label_selector="app=api"), BASELINE, WINDOW, now=T(15))
     assert out.failures == ["api-1/app: 404 pod not found"]
     assert out.window_text == ""
+
+
+def test_api_errors_are_recorded_without_headers_or_raw_body() -> None:
+    error = ApiException(status=400, reason="Bad Request")
+    error.body = '{"kind":"Status","message":"container \\"app\\" in pod \\"api-1\\" is waiting to start: ContainerCreating"}'
+    error.headers = {"Audit-Id": "9092e9c7"}
+    collector, _ = _collector(error=error)
+    out = collector.collect_window("shop", None, MagicMock(label_selector="app=api"), BASELINE, WINDOW, now=T(15))
+    assert out.failures == [
+        'api-1/app: HTTP 400: container "app" in pod "api-1" is waiting to start: ContainerCreating'
+    ]
 
 
 def test_tail_limit_marks_truncated() -> None:

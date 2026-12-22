@@ -93,9 +93,14 @@ class KubeApiCollector(BaseCollector):
             pod_ts = _parse_ts(pod.metadata.creation_timestamp)
             target = Target(kind="Pod", namespace=namespace, name=pod_name)
 
-            # Pending pods
+            conditions = (pod.status.conditions if pod.status else None) or []
+            cs_list = (pod.status.container_statuses if pod.status else None) or []
+
+            # Pending pods that the scheduler has not placed. A placed pod that is still
+            # Pending is waiting on a container, which the checks below report.
             phase = (pod.status.phase if pod.status else None) or ""
-            if phase == "Pending":
+            scheduled = any(c.type == "PodScheduled" and c.status == "True" for c in conditions)
+            if phase == "Pending" and not scheduled:
                 signals.append(
                     Signal(
                         ts=pod_ts,
@@ -139,10 +144,14 @@ class KubeApiCollector(BaseCollector):
                         ),
                     ))
 
-            # Probe failures from pod conditions
-            conditions = (pod.status.conditions if pod.status else None) or []
+            # Probe failures: a container that is running but not ready. Containers that are
+            # waiting or terminated are reported by their own state below.
+            running_unready = any(
+                getattr(getattr(cs, "state", None), "running", None) and not getattr(cs, "ready", False)
+                for cs in cs_list
+            )
             for cond in conditions:
-                if cond.type == "ContainersReady" and cond.status == "False":
+                if cond.type == "ContainersReady" and cond.status == "False" and (running_unready or not cs_list):
                     reason = getattr(cond, "reason", None) or "unknown"
                     signals.append(
                         Signal(
@@ -157,7 +166,6 @@ class KubeApiCollector(BaseCollector):
                     break
 
             # Per-container status checks
-            cs_list = (pod.status.container_statuses if pod.status else None) or []
             for cs in cs_list:
                 ct = Target(
                     kind="Pod",

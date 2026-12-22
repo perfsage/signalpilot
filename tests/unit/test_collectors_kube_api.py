@@ -133,3 +133,44 @@ class TestKubeApiCollector:
         mock_api.list_namespace.return_value = MagicMock()
         collector._api = mock_api
         assert collector.is_available() is True
+
+
+def _collect_pod(phase: str, conditions: list[dict], container_state: dict) -> list:
+    collector = KubeApiCollector()
+    collector._api = MagicMock()
+    collector._api.list_namespaced_pod.return_value = make_pod_list({"items": [{
+        "metadata": {"name": "p", "namespace": "default", "creation_timestamp": "2024-06-01T13:00:00Z"},
+        "spec": {"containers": []},
+        "status": {
+            "phase": phase,
+            "conditions": conditions,
+            "container_statuses": [{
+                "name": "app", "ready": False, "restart_count": 0, "last_state": None,
+                "state": {"running": None, "waiting": None, "terminated": None, **container_state},
+            }],
+        },
+    }]})
+    return [s.kind for s in collector.collect("default")]
+
+
+_NOT_READY = {"type": "ContainersReady", "status": "False", "reason": "ContainersNotReady"}
+_SCHEDULED = {"type": "PodScheduled", "status": "True", "reason": None}
+
+
+def test_a_scheduled_pod_waiting_for_its_image_is_neither_unschedulable_nor_a_probe_failure():
+    kinds = _collect_pod(
+        "Pending", [_SCHEDULED, _NOT_READY], {"waiting": {"reason": "ImagePullBackOff"}}
+    )
+    assert kinds == [SignalKind.IMAGE_PULL_ERROR]
+
+
+def test_a_crash_looping_container_is_not_reported_as_a_probe_failure():
+    kinds = _collect_pod(
+        "Running", [_SCHEDULED, _NOT_READY], {"waiting": {"reason": "CrashLoopBackOff"}}
+    )
+    assert kinds == [SignalKind.CRASH_LOOP]
+
+
+def test_a_running_container_that_is_not_ready_is_a_probe_failure():
+    kinds = _collect_pod("Running", [_SCHEDULED, _NOT_READY], {"running": {"started_at": None}})
+    assert kinds == [SignalKind.PROBE_FAILURE]

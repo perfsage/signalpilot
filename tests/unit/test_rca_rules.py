@@ -25,6 +25,7 @@ from signalpilot.rca.rules import (
     rule_crash_loop,
     rule_image_pull_error,
     rule_init_container_fail,
+    rule_latency_spike,
     rule_network_latency,
     rule_oom_killed,
     rule_pending_unschedulable,
@@ -437,3 +438,84 @@ class TestRuleInitContainerFail:
         )
         finding = rule_init_container_fail(ctx)[0]
         assert cluster in finding.evidence
+
+
+class TestFindingsNameTheAffectedPod:
+    """Regressions found on a live cluster with many broken workloads in one namespace."""
+
+    def test_unschedulable_names_the_pod_the_scheduler_rejected(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="big-7d9f8b6c5-bbbbb"),
+            message="FailedScheduling: 0/1 nodes are available: 1 Insufficient cpu.",
+        )
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.PENDING_POD, name="other-7d9f8b6c5-aaaaa"),
+            make_sig(SignalKind.PENDING_POD, name="big-7d9f8b6c5-bbbbb"),
+            event,
+        ])
+        finding = rule_pending_unschedulable(ctx)[0]
+        assert finding.target.name == "big-7d9f8b6c5-bbbbb"
+        assert {e.target.name for e in finding.evidence} == {"big-7d9f8b6c5-bbbbb"}
+        assert any("set resources deployment/big -n ns " in (f.kubectl_snippet or "") for f in finding.fixes)
+
+    def test_probe_evidence_comes_from_the_failing_pod_only(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.PROBE_FAILURE, name="web-7d9f8b6c5-aaaaa"),
+            make_sig(SignalKind.PROBE_FAILURE, name="api-7d9f8b6c5-bbbbb"),
+            make_sig(SignalKind.LOG_ERROR_RATE, name="db-7d9f8b6c5-ccccc", value=1.0),
+        ])
+        finding = rule_probe_failure(ctx)[0]
+        assert {e.target.name for e in finding.evidence} == {"web-7d9f8b6c5-aaaaa"}
+
+    def test_cpu_throttling_names_the_most_throttled_pod(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CPU_THROTTLED, name="mild-7d9f8b6c5-aaaaa", value=0.54),
+            make_sig(SignalKind.CPU_THROTTLED, name="hot-7d9f8b6c5-bbbbb", value=0.99),
+        ])
+        finding = rule_cpu_throttled(ctx)[0]
+        assert finding.target.name == "hot-7d9f8b6c5-bbbbb"
+        assert {e.target.name for e in finding.evidence} == {"hot-7d9f8b6c5-bbbbb"}
+        assert "deployment hot -n ns " in finding.fixes[0].kubectl_snippet
+
+    def test_oom_command_targets_the_whole_workload_name_and_namespace(self):
+        ctx = make_ctx(signals=[make_sig(SignalKind.OOM_KILLED, name="sp-test-oom-75cb794fd5-9twrm")])
+        snippet = rule_oom_killed(ctx)[0].fixes[0].kubectl_snippet
+        assert snippet.startswith("kubectl set resources deployment sp-test-oom -n ns -c app ")
+
+    def test_crash_loop_commands_carry_the_namespace(self):
+        ctx = make_ctx(signals=[make_sig(SignalKind.CRASH_LOOP, name="api-7d9f8b6c5-aaaaa")])
+        snippet = rule_crash_loop(ctx)[0].fixes[0].kubectl_snippet
+        assert snippet == "kubectl logs -n ns api-7d9f8b6c5-aaaaa -c app --previous"
+
+    def test_a_backoff_event_without_an_init_container_is_not_an_init_failure(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="api-pod-abc"),
+            message="BackOff: Back-off restarting failed container app in pod api-pod-abc",
+        )
+        assert rule_init_container_fail(make_ctx(signals=[event])) == []
+
+    def test_init_failure_commands_name_the_failing_pod_and_container(self):
+        signal = Signal(
+            type="signal", ts=T0, source=SignalSource.KUBE_API,
+            kind=SignalKind.CRASH_LOOP, severity=Severity.CRITICAL,
+            target=Target(kind="Pod", namespace="ns", name="pod-abc", container="wait-for-db"),
+            message="Init container wait-for-db failed (exit_code=1, reason=Error) [init:fail]",
+        )
+        snippets = [f.kubectl_snippet for f in rule_init_container_fail(make_ctx(signals=[signal]))[0].fixes]
+        assert snippets == [
+            "kubectl logs -n ns pod-abc -c wait-for-db --previous",
+            "kubectl describe pod -n ns pod-abc",
+        ]
+
+    def test_latency_finding_names_the_workload_that_is_slow(self):
+        slow = Signal(
+            type="signal", ts=T0, source=SignalSource.PROMETHEUS,
+            kind=SignalKind.LATENCY_P95, severity=Severity.HIGH,
+            target=Target(kind="Deployment", namespace="ns", name="checkout"),
+            value=30.0, message="Latency p95: 30000ms",
+        )
+        assert rule_latency_spike(make_ctx(signals=[slow]))[0].target.name == "checkout"

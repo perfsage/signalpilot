@@ -66,6 +66,15 @@ def _finding_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
+def _workload(ctx: RcaContext, pod_name: str) -> str:
+    """The deployment under analysis, else the name a pod was generated from."""
+    return ctx.deployment or pod_name.rsplit("-", 2)[0]
+
+
+def _about(signals: list[Signal], pod_name: str) -> list[Signal]:
+    return [s for s in signals if s.target.name == pod_name]
+
+
 # ─────────────────────────── Individual Rules ────────────────────────────── #
 
 def rule_oom_killed(ctx: RcaContext) -> list[Finding]:
@@ -129,8 +138,8 @@ def rule_oom_killed(ctx: RcaContext) -> list[Finding]:
                 description="Raise container memory limit",
                 kind="patch",
                 kubectl_snippet=(
-                    f'kubectl set resources deployment {sig.target.name.split("-")[0]} '
-                    f'-c {sig.target.container or "app"} '
+                    f'kubectl set resources deployment {_workload(ctx, sig.target.name)} '
+                    f'-n {ctx.namespace} -c {sig.target.container or "app"} '
                     + (f"--limits=memory={proposed_limit}" if proposed_limit else "--limits=memory=<NEW_LIMIT>")
                 ),
                 expected_improvement="OOMKilled events should stop",
@@ -156,8 +165,8 @@ def rule_cpu_throttled(ctx: RcaContext) -> list[Finding]:
 
     latency_reg = ctx.has_regression(SignalKind.LATENCY_P95.value)
 
-    evidence = list(high_throttle[:3])
-    sig = high_throttle[0]
+    sig = max(high_throttle, key=lambda s: s.value or 0.0)
+    evidence = _about(high_throttle, sig.target.name)[:3]
 
     confidence = 0.7
     if latency_reg:
@@ -194,7 +203,7 @@ def rule_cpu_throttled(ctx: RcaContext) -> list[Finding]:
             kind="patch",
             kubectl_snippet=(
                 "kubectl set resources deployment "
-                + (ctx.deployment or sig.target.name.rsplit("-", 2)[0])
+                + f"{_workload(ctx, sig.target.name)} -n {ctx.namespace}"
                 + f" --limits=cpu={proposed_limit or '<NEW_LIMIT>'}"
                 + (f" --requests=cpu={proposed_limit}" if proposed_limit else "")
             ),
@@ -243,14 +252,18 @@ def rule_crash_loop(ctx: RcaContext) -> list[Finding]:
     fixes = [Fix(
         description="Check container logs for crash reason",
         kind="info",
-        kubectl_snippet=f"kubectl logs {sig.target.name} -c {sig.target.container or 'app'} --previous",
+        kubectl_snippet=(
+            f"kubectl logs -n {ctx.namespace} {sig.target.name} -c {sig.target.container or 'app'} --previous"
+        ),
         expected_improvement="Identify crash cause from logs",
     )]
     if config_changed:
         fixes.append(Fix(
             description="Roll back to previous revision if config change is the cause",
             kind="rollback",
-            kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or sig.target.name.rsplit('-', 2)[0]}",
+            kubectl_snippet=(
+                f"kubectl rollout undo deployment/{_workload(ctx, sig.target.name)} -n {ctx.namespace}"
+            ),
             expected_improvement="CrashLoopBackOff should stop if config change was the cause",
         ))
 
@@ -292,12 +305,12 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
     if ctx.deploy_change and ctx.deploy_change.image_diffs:
         bad_image = ctx.deploy_change.image_diffs[0].to_image
 
-    workload = ctx.deployment or sig.target.name.rsplit("-", 2)[0]
+    workload = _workload(ctx, sig.target.name)
     rollback = [
         Fix(
             description="Roll back to previous image",
             kind="rollback",
-            kubectl_snippet=f"kubectl rollout undo deployment/{workload}",
+            kubectl_snippet=f"kubectl rollout undo deployment/{workload} -n {ctx.namespace}",
             expected_improvement="Pods should start pulling the previous working image",
         )
     ] if ctx.deploy_change else []
@@ -338,12 +351,12 @@ def rule_probe_failure(ctx: RcaContext) -> list[Finding]:
         return []
 
     sig = probe_sigs[0]
-    evidence: list = list(probe_sigs[:2])
-    event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
+    evidence: list = _about(probe_sigs, sig.target.name)[:2]
+    event_sigs = [s for s in _about(ctx.signals_by_kind(SignalKind.EVENT), sig.target.name)
                   if any(kw in s.message for kw in ("Unhealthy", "probe", "Readiness", "Liveness"))]
     evidence.extend(event_sigs[:1])
     # Add log signals as corroborating evidence
-    log_err_sigs = ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE)
+    log_err_sigs = _about(ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE), sig.target.name)
     evidence.extend(log_err_sigs[:1])
 
     probe_info = ""
@@ -393,14 +406,14 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
     event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
                   if "FailedScheduling" in s.message or "Insufficient" in s.message]
 
-    sig = pending_sigs[0]
-    evidence: list = list(pending_sigs[:2]) + list(event_sigs[:2])
-    # Corroborate with node condition signals (resource requests)
-    node_cond_sigs = ctx.signals_by_kind(SignalKind.NODE_CONDITION)
-    evidence.extend(node_cond_sigs[:1])
-    # Corroborate with probe failure signals
-    probe_sigs_corr = ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
-    evidence.extend(probe_sigs_corr[:1])
+    # Prefer the pod the scheduler actually rejected.
+    rejected = {s.target.name for s in event_sigs}
+    sig = next((s for s in pending_sigs if s.target.name in rejected), pending_sigs[0])
+    name = sig.target.name
+    event_sigs = _about(event_sigs, name)
+    evidence: list = _about(pending_sigs, name)[:2] + event_sigs[:2]
+    # Corroborate with the pod's resource requests
+    evidence.extend(_about(ctx.signals_by_kind(SignalKind.NODE_CONDITION), name)[:1])
 
     return [Finding(
         id=_finding_id(),
@@ -425,7 +438,10 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
             Fix(
                 description="Reduce CPU/memory requests if over-requested",
                 kind="patch",
-                kubectl_snippet=f"kubectl set resources deployment/{ctx.deployment or 'DEPLOYMENT'} --requests=cpu=100m,memory=128Mi",
+                kubectl_snippet=(
+                    f"kubectl set resources deployment/{_workload(ctx, name)} -n {ctx.namespace} "
+                    "--requests=cpu=100m,memory=128Mi"
+                ),
                 expected_improvement="Pod should schedule if requests are within node capacity",
             ),
         ],
@@ -569,6 +585,8 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
         namespace=ctx.namespace,
         name=ctx.deployment or ctx.namespace,
     )
+    if not ctx.deployment and (regression or above_threshold) and p95_sigs:
+        target = p95_sigs[0].target
 
     confidence = 0.75
     if latency_clusters:
@@ -662,13 +680,13 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
     # Detect via kube_api CRASH_LOOP signals with the [init:fail] marker
     crash_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.CRASH_LOOP)
-        if "[init:fail]" in s.message or "init" in s.message.lower()
+        if "[init:fail]" in s.message or "init container" in s.message.lower()
     ]
     # Detect via K8s events (BackOff on init container)
     init_event_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.EVENT)
         if any(kw.lower() in s.message.lower()
-               for kw in ("back-off", "backoff", "Init:", "init container"))
+               for kw in ("Init:", "init container"))
     ]
     kube_sigs = [
         s for s in ctx.signals_by_kind(SignalKind.RESTART)
@@ -708,19 +726,16 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
                 description="Check init container logs for failure reason",
                 kind="info",
                 kubectl_snippet=(
-                    f"kubectl logs -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'} "
-                    "-c init-checker --previous"
+                    f"kubectl logs -n {ctx.namespace} {sig.target.name} "
+                    + (f"-c {sig.target.container}" if sig.target.container else "--all-containers")
+                    + " --previous"
                 ),
                 expected_improvement="Identify exit code and error message",
             ),
             Fix(
                 description="Describe pod to see init container status",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="See init container exit code and events",
             ),
         ],

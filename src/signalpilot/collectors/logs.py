@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -135,6 +136,17 @@ def _read_pod_log_safe(
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     return _decode_log(insecure_api.read_namespaced_pod_log(**kwargs) or "")
+
+
+def _describe(exc: Exception) -> str:
+    """An API error as one line: status and server message, without headers or raw body."""
+    if not isinstance(exc, ApiException):
+        return str(exc)
+    try:
+        message = json.loads(exc.body)["message"]
+    except (TypeError, ValueError, KeyError):
+        message = exc.reason
+    return f"HTTP {exc.status}: {message}"
 
 
 def _is_unexpected(exc: Exception) -> bool:
@@ -441,7 +453,7 @@ class LogsCollector(BaseCollector):
                         timestamps=True,
                     )
                 except Exception as exc:
-                    failures.append(f"{pod_name}/{container.name}: {exc}")
+                    failures.append(f"{pod_name}/{container.name}: {_describe(exc)}")
                     unreadable += 1
                     unexpected_failure = unexpected_failure or _is_unexpected(exc)
                     continue
@@ -461,7 +473,7 @@ class LogsCollector(BaseCollector):
                             timestamps=True,
                         )
                     except Exception as exc:
-                        failures.append(f"{pod_name}/{container.name} (previous): {exc}")
+                        failures.append(f"{pod_name}/{container.name} (previous): {_describe(exc)}")
                         unexpected_failure = unexpected_failure or _is_unexpected(exc)
                         previous_missing = True
                     else:

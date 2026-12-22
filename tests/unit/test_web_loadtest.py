@@ -1,0 +1,288 @@
+"""Load-test mode endpoints (perfsage-spec protocols section 3) and the local-only guard."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from signalpilot.analysis.loadtest import LoadTestManager, SampleBatch
+from signalpilot.analysis.options import AnalysisOptions
+from signalpilot.config import get_settings
+from signalpilot.models import Analysis
+from signalpilot.web.app import create_app
+
+LOCAL = "http://127.0.0.1:8080"
+
+
+def run_context(**update: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "schema": "perfsage.run-context/1.0",
+        "run_id": "run-42",
+        "project": "checkout",
+        "sut": {"k8s": {"namespace": "shop"}},
+    }
+    doc.update(update)
+    return doc
+
+
+class QuietSampler:
+    def sample(self, since_seconds: int) -> SampleBatch:
+        return SampleBatch(signals=[], logs={}, failures=[])
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = datetime.now(timezone.utc) - timedelta(minutes=30)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def analysed() -> list[AnalysisOptions]:
+    return []
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, analysed: list[AnalysisOptions], clock: Clock
+) -> TestClient:
+    monkeypatch.setenv("SIGNALPILOT_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+
+    def analyse(options: AnalysisOptions) -> Analysis:
+        analysed.append(options)
+        return Analysis(
+            id=options.analysis_id or "x", ts=clock.now, namespace=options.namespace,
+            deploy_change=None,
+        )
+
+    manager = LoadTestManager(
+        sampler_factory=lambda ns, dep: QuietSampler(), analyse=analyse, interval_s=0.01, now=clock
+    )
+    yield TestClient(create_app(loadtest=manager), base_url=LOCAL)
+    manager.shutdown()
+    get_settings.cache_clear()
+
+
+def wait_for_state(client: TestClient, run_id: str, state: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 5
+    while True:
+        body = client.get(f"/api/loadtest/runs/{run_id}").json()
+        if body["state"] == state:
+            return body
+        if time.monotonic() > deadline:
+            raise AssertionError(f"run stayed {body}")
+        time.sleep(0.01)
+
+
+def test_start_end_and_status_follow_the_protocol(
+    client: TestClient, analysed: list[AnalysisOptions], clock: Clock
+) -> None:
+    started = client.post("/api/loadtest/runs", json=run_context())
+    assert started.status_code == 201
+    assert started.json() == {"run_id": "run-42"}
+
+    running = client.get("/api/loadtest/runs/run-42")
+    assert running.status_code == 200
+    assert running.json() == {"run_id": "run-42", "state": "running", "analysis_id": None, "error": None}
+
+    clock.now += timedelta(minutes=10)
+    ended = client.post("/api/loadtest/runs/run-42/end")
+    assert ended.status_code == 202
+    assert set(ended.json()) == {"run_id", "analysis_id"}
+    analysis_id = ended.json()["analysis_id"]
+    assert analysis_id
+
+    done = wait_for_state(client, "run-42", "done")
+    assert done == {"run_id": "run-42", "state": "done", "analysis_id": analysis_id, "error": None}
+    assert analysed[0].window is not None
+    assert analysed[0].window.end - analysed[0].window.start == timedelta(minutes=10)
+    assert analysed[0].run_id == "run-42"
+
+
+def test_end_accepts_an_explicit_rfc3339_end(
+    client: TestClient, analysed: list[AnalysisOptions], clock: Clock
+) -> None:
+    start = clock.now
+    client.post("/api/loadtest/runs", json=run_context())
+    clock.now += timedelta(minutes=10)
+    end = (start + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    response = client.post("/api/loadtest/runs/run-42/end", json={"end": end})
+    assert response.status_code == 202
+    wait_for_state(client, "run-42", "done")
+    assert analysed[0].window is not None
+    assert analysed[0].window.end - analysed[0].window.start == timedelta(minutes=5)
+
+
+def test_repeated_start_returns_the_same_run(client: TestClient) -> None:
+    assert client.post("/api/loadtest/runs", json=run_context()).status_code == 201
+    again = client.post("/api/loadtest/runs", json=run_context())
+    assert again.status_code == 200
+    assert again.json() == {"run_id": "run-42"}
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "detail"),
+    [
+        (run_context(sut={"k8s": {}}), 422, "sut.k8s.namespace"),
+        ({"schema": "perfsage.run-context/1.0", "project": "p"}, 422, "run_id"),
+        (["not", "an", "object"], 422, "JSON object"),
+    ],
+)
+def test_invalid_run_context_is_rejected_with_the_reason(
+    client: TestClient, body: Any, status: int, detail: str
+) -> None:
+    response = client.post("/api/loadtest/runs", json=body)
+    assert response.status_code == status
+    assert detail in response.json()["detail"]
+
+
+def test_non_json_and_oversized_bodies_are_rejected(client: TestClient) -> None:
+    text = client.post(
+        "/api/loadtest/runs", content=json.dumps(run_context()), headers={"Content-Type": "text/plain"}
+    )
+    assert text.status_code == 415
+    broken = client.post(
+        "/api/loadtest/runs", content="{", headers={"Content-Type": "application/json"}
+    )
+    assert broken.status_code == 400
+    assert "not valid JSON" in broken.json()["detail"]
+    huge = client.post("/api/loadtest/runs", json=run_context(tags={"x": "y" * 70_000}))
+    assert huge.status_code == 413
+    empty = client.post("/api/loadtest/runs", headers={"Content-Type": "application/json"})
+    assert empty.status_code == 422
+
+
+def test_unknown_run_is_404(client: TestClient) -> None:
+    assert client.get("/api/loadtest/runs/nope").status_code == 404
+    assert client.post("/api/loadtest/runs/nope/end").status_code == 404
+
+
+def test_bad_end_is_422(client: TestClient, clock: Clock) -> None:
+    client.post("/api/loadtest/runs", json=run_context())
+    clock.now += timedelta(minutes=1)
+    response = client.post("/api/loadtest/runs/run-42/end", json={"end": "2001-01-01T00:00:00Z"})
+    assert response.status_code == 422
+    assert "not after the run start" in response.json()["detail"]
+    assert client.get("/api/loadtest/runs/run-42").json()["state"] == "running"
+
+
+class TestLocalOnly:
+    @pytest.fixture
+    def plain(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+        monkeypatch.setenv("SIGNALPILOT_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("SIGNALPILOT_WEB_ALLOWED_HOSTS", raising=False)
+        get_settings.cache_clear()
+        yield TestClient(create_app(), base_url=LOCAL)
+        get_settings.cache_clear()
+
+    @pytest.mark.parametrize(
+        "host", ["127.0.0.1:8080", "localhost:8080", "[::1]:8080", "LOCALHOST", "127.0.0.1"]
+    )
+    def test_loopback_hosts_are_served(self, plain: TestClient, host: str) -> None:
+        assert plain.get("/api/loadtest/runs/x", headers={"Host": host}).status_code == 404
+
+    @pytest.mark.parametrize("host", ["evil.example.com", "evil.example.com:8080", "10.0.0.5:8080", "", "a b"])
+    def test_other_hosts_are_refused_to_stop_dns_rebinding(self, plain: TestClient, host: str) -> None:
+        response = plain.post("/api/loadtest/runs", json=run_context(), headers={"Host": host})
+        assert response.status_code == 400
+        assert "Host" in response.json()["detail"]
+
+    @pytest.mark.parametrize("origin", ["http://evil.example.com", "null", "http://127.0.0.1:9999"])
+    def test_cross_origin_requests_are_refused(self, plain: TestClient, origin: str) -> None:
+        response = plain.post("/api/loadtest/runs", json=run_context(), headers={"Origin": origin})
+        assert response.status_code == 403
+        assert "Origin" in response.json()["detail"]
+        settings = plain.post("/api/settings", json={"llm_provider": "x"}, headers={"Origin": origin})
+        assert settings.status_code == 403
+
+    def test_same_origin_requests_are_served(self, plain: TestClient) -> None:
+        response = plain.get("/api/loadtest/runs/x", headers={"Origin": LOCAL})
+        assert response.status_code == 404
+
+    def test_extra_allowed_hosts(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SIGNALPILOT_DATA_DIR", str(tmp_path))
+        get_settings.cache_clear()
+        client = TestClient(create_app(allowed_hosts=["perf-lab.internal"]), base_url="http://perf-lab.internal")
+        assert client.get("/api/loadtest/runs/x").status_code == 404
+        assert client.get("/api/loadtest/runs/x", headers={"Host": "localhost"}).status_code == 400
+        get_settings.cache_clear()
+
+
+def test_allowed_hosts_setting_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIGNALPILOT_WEB_ALLOWED_HOSTS", '["perf-lab.internal"]')
+    get_settings.cache_clear()
+    try:
+        assert get_settings().web_allowed_hosts == ["perf-lab.internal"]
+    finally:
+        get_settings.cache_clear()
+
+
+class TestServeCommand:
+    @pytest.fixture
+    def served(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        import uvicorn
+
+        captured: dict[str, Any] = {}
+
+        def fake_run(app: Any, host: str, port: int) -> None:
+            captured.update(app=app, host=host, port=port)
+
+        monkeypatch.setattr(uvicorn, "run", fake_run)
+        monkeypatch.delenv("SIGNALPILOT_WEB_ALLOWED_HOSTS", raising=False)
+        get_settings.cache_clear()
+        yield captured
+        get_settings.cache_clear()
+
+    @staticmethod
+    def allowed(app: Any) -> frozenset[str]:
+        from signalpilot.web.app import LocalOnlyMiddleware
+
+        for middleware in app.user_middleware:
+            if middleware.cls is LocalOnlyMiddleware:
+                return frozenset(middleware.kwargs["allowed_hosts"])
+        raise AssertionError("LocalOnlyMiddleware is not installed")
+
+    @pytest.mark.parametrize("command", ["serve", "ui"])
+    def test_serve_and_ui_answer_loopback_only_by_default(self, served: dict[str, Any], command: str) -> None:
+        from typer.testing import CliRunner
+
+        from signalpilot.cli import app
+
+        result = CliRunner().invoke(app, [command, "--port", "9001"])
+        assert result.exit_code == 0, result.output
+        assert served["host"] == "127.0.0.1" and served["port"] == 9001
+        assert self.allowed(served["app"]) == {"127.0.0.1", "localhost", "::1"}
+
+    def test_allow_host_and_bound_address_are_added(self, served: dict[str, Any]) -> None:
+        from typer.testing import CliRunner
+
+        from signalpilot.cli import app
+
+        result = CliRunner().invoke(
+            app, ["ui", "--host", "10.1.2.3", "--allow-host", "perf-lab.internal", "--allow-host", "jenkins"]
+        )
+        assert result.exit_code == 0, result.output
+        assert self.allowed(served["app"]) >= {"10.1.2.3", "perf-lab.internal", "jenkins", "localhost"}
+
+    def test_wildcard_bind_is_not_an_allowed_host(self, served: dict[str, Any]) -> None:
+        from typer.testing import CliRunner
+
+        from signalpilot.cli import app
+
+        result = CliRunner().invoke(app, ["serve", "--host", "0.0.0.0"])
+        assert result.exit_code == 0, result.output
+        assert "0.0.0.0" not in self.allowed(served["app"])
+        assert "--allow-host" in result.output

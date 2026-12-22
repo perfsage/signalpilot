@@ -328,17 +328,33 @@ def gate(
 def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8080, "--port"),
+    allow_host: list[str] = typer.Option(
+        [], "--allow-host",
+        help="Extra host name the server answers to (repeatable); loopback names are always allowed",
+    ),
 ) -> None:
-    """Launch the web dashboard."""
+    """Launch the web dashboard and the load-test mode API."""
     import uvicorn
 
     from signalpilot.web.app import create_app
 
-    web_app = create_app()
+    allowed = [*get_settings().web_allowed_hosts, *allow_host]
+    wildcard = host in ("0.0.0.0", "::", "")
+    if not wildcard:
+        allowed.append(host)
+    web_app = create_app(allowed_hosts=allowed)
+    if wildcard:
+        console.print(
+            f"[yellow]Listening on every interface, but only these host names are served: "
+            f"{escape(', '.join(dict.fromkeys(allowed)))}. Add others with --allow-host.[/yellow]"
+        )
     console.print(f"[blue]Dashboard v2 at http://{host}:{port}[/blue]")
     console.print("[dim]Hard-refresh (Cmd+Shift+R) if you see an old basic UI[/dim]")
     console.print("[dim]Press Ctrl+C to stop the server[/dim]")
     uvicorn.run(web_app, host=host, port=port)
+
+
+app.command(name="ui", help="Launch the web dashboard and the load-test mode API (alias of serve).")(serve)
 
 
 @app.command()

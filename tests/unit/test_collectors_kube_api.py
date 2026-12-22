@@ -340,3 +340,57 @@ def test_a_slow_scheduled_pod_is_not_stuck_right_after_it_is_placed() -> None:
         "conditions": [placed], "container_statuses": [_status("app", _waiting("ContainerCreating"))],
     }, created=_ago(minutes=6)))
     assert signals == []
+
+
+def _running(ready: bool, last_exit: int) -> dict:
+    status = _status("proxy", {"running": {"started_at": None}, "waiting": None, "terminated": None}, 1)
+    status["ready"] = ready
+    status["last_state"] = {"terminated": {"exit_code": last_exit}}
+    return status
+
+
+def _with_sidecar(pod: dict) -> dict:
+    pod["spec"]["init_containers"] = [{"name": "proxy", "restart_policy": "Always"}]
+    return pod
+
+
+@pytest.mark.parametrize("code", [137, 143])
+def test_a_sidecar_stopped_when_its_job_completed_is_not_a_failure(code: int) -> None:
+    pod = _pod("job-1", "Succeeded", {
+        "conditions": [_SCHEDULED], "container_statuses": [_status("app", _exited(0, _ago(minutes=1)))],
+        "init_container_statuses": [_status("proxy", _exited(code, _ago(minutes=1)))],
+    })
+    assert _collect(_with_sidecar(pod)) == []
+
+
+def test_a_failed_job_blames_the_app_and_not_the_sidecar_it_stopped() -> None:
+    pod = _pod("job-1", "Failed", {
+        "conditions": [_SCHEDULED], "container_statuses": [_status("app", _exited(1, _ago(minutes=1)))],
+        "init_container_statuses": [_status("proxy", _exited(137, _ago(minutes=1)))],
+    })
+    signals = _collect(_with_sidecar(pod))
+    assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
+
+
+def test_a_healthy_sidecar_that_restarted_once_is_not_a_failure() -> None:
+    pod = _pod("api-1", "Running", {
+        "conditions": [_SCHEDULED], "container_statuses": [],
+        "init_container_statuses": [_running(True, 255)],
+    })
+    assert _collect(_with_sidecar(pod)) == []
+
+
+def test_a_crash_looping_sidecar_is_still_reported() -> None:
+    pod = _pod("api-1", "Running", {
+        "conditions": [_SCHEDULED], "container_statuses": [],
+        "init_container_statuses": [_status("proxy", _waiting("CrashLoopBackOff"), 4)],
+    })
+    assert _summary(_collect(_with_sidecar(pod))) == [(SignalKind.CRASH_LOOP, "proxy")]
+
+
+def test_one_finished_job_index_does_not_hide_another_that_failed() -> None:
+    failed = _failed("job-0", _ago(minutes=5), owner="u1")
+    done = _pod("job-1", "Succeeded", {"conditions": [], "container_statuses": []}, owner="u1")
+    for pod, index in ((failed, "0"), (done, "1")):
+        pod["metadata"]["annotations"] = {"batch.kubernetes.io/job-completion-index": index}
+    assert _summary(_collect(failed, done)) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]

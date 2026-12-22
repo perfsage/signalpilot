@@ -44,6 +44,10 @@ NOT_AN_ERROR_PATTERN = re.compile(
     r"""|(?i:\blevel"?\s*[=:]\s*"?(info|debug|trace|warn))"""
     r"""|(?i:\berr(or)?"?\s*[=:]\s*"?(nil|null|none|<nil>|false)\b)"""
 )
+# Lines that continue an earlier record (stack traces); they must not dilute the error share.
+CONTINUATION_PATTERN = re.compile(
+    r"""^(at (<\*>|[\w$.]+\S*\()|\.\.\. |Caused by:|Traceback \(|File ["<]|(\w+\.)+\w*(Exception|Error)\b)"""
+)
 # Below this share of all lines, uncompared errors do not fail a gate on their own.
 UNCOMPARED_ERROR_HIGH_SHARE = 0.05
 
@@ -580,7 +584,11 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
     if total < UNCOMPARED_ERROR_MIN_LINES:
         return []
     clusters.sort(key=lambda c: -c.count_after)
-    share = total / sum(c.count_after for c in ctx.log_clusters)
+    records = sum(
+        c.count_after for c in ctx.log_clusters
+        if c in clusters or not CONTINUATION_PATTERN.search(c.template)
+    )
+    share = total / records
 
     explanation = (
         f"{total} error line(s) ({share:.0%} of all lines) in {len(clusters)} pattern(s) were logged, for example "

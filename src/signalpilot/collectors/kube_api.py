@@ -48,9 +48,22 @@ def _waiting_signal(status, target: Target, ts: datetime, stuck: bool, label: st
     )
 
 
-def _owner_uid(pod) -> Optional[str]:
+def _replaces(pod) -> Optional[tuple[str, Optional[str]]]:
+    """What a healthy pod stands in for: its controller, and in an indexed Job only that index."""
     owners = getattr(pod.metadata, "owner_references", None) or []
-    return next((o.uid for o in owners if getattr(o, "controller", False)), None)
+    uid = next((o.uid for o in owners if getattr(o, "controller", False)), None)
+    if uid is None:
+        return None
+    annotations = getattr(pod.metadata, "annotations", None) or {}
+    if not isinstance(annotations, dict):
+        annotations = vars(annotations)
+    return uid, annotations.get("batch.kubernetes.io/job-completion-index")
+
+
+def _sidecars(pod) -> set[str]:
+    """Init containers that keep running beside the app (native sidecars)."""
+    containers = getattr(pod.spec, "init_containers", None) or []
+    return {c.name for c in containers if getattr(c, "restart_policy", None) == "Always"}
 
 
 def _is_healthy(pod) -> bool:
@@ -146,7 +159,7 @@ class KubeApiCollector(BaseCollector):
             datetime.fromtimestamp(since_ts, timezone.utc)
             if since_ts is not None else now - timedelta(seconds=FAILED_POD_RECENT_S)
         )
-        recovered = {_owner_uid(p) for p in pod_list.items if _is_healthy(p)} - {None}
+        recovered = {_replaces(p) for p in pod_list.items if _is_healthy(p)} - {None}
 
         for pod in pod_list.items:
             pod_name = pod.metadata.name
@@ -160,7 +173,7 @@ class KubeApiCollector(BaseCollector):
             if phase == "Failed":
                 # A failed pod stays in the namespace long after it has been dealt with.
                 statuses = [*(getattr(pod.status, "init_container_statuses", None) or []), *cs_list]
-                if _owner_uid(pod) in recovered or _failed_at(statuses, conditions, pod_ts) < failed_since:
+                if _replaces(pod) in recovered or _failed_at(statuses, conditions, pod_ts) < failed_since:
                     continue
             stuck = (
                 phase != "Failed"
@@ -330,7 +343,14 @@ class KubeApiCollector(BaseCollector):
                 getattr(pod.status, "init_container_statuses", None)
                 if pod.status else None
             ) or []
+            sidecars = _sidecars(pod)
+            # Sidecars are stopped, often with 137 or 143, once their pod is finishing.
+            finishing = phase in ("Succeeded", "Failed") or bool(getattr(pod.metadata, "deletion_timestamp", None))
             for ics in init_cs_list:
+                if ics.name in sidecars:
+                    healthy = getattr(ics, "ready", False) and getattr(ics.state, "running", None)
+                    if finishing or healthy:
+                        continue
                 ics_target = Target(
                     kind="Pod",
                     namespace=namespace,
@@ -379,7 +399,8 @@ class KubeApiCollector(BaseCollector):
                     signals.append(signal)
 
             if phase == "Failed" and not explained_by_init:
-                signals.extend(_failed_signals(pod, [*init_cs_list, *cs_list], target_name=pod_name,
+                ran = [s for s in init_cs_list if s.name not in sidecars]
+                signals.extend(_failed_signals(pod, [*ran, *cs_list], target_name=pod_name,
                                                namespace=namespace, ts=pod_ts))
 
         return signals

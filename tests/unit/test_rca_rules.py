@@ -740,3 +740,14 @@ def test_pods_failing_for_two_reasons_keep_both_findings():
     kept = deduplicate(findings)
     assert len(kept) == 2
     assert any("b-pod" in f.explanation for f in kept)
+
+
+@pytest.mark.parametrize("frames", [
+    ["at <*>", "java.lang.IllegalStateException: no order", "Caused by: java.io.IOException", "... <*> more"],
+    ["Traceback (most recent call last):", 'File <*> line <*> in handle'],
+])
+def test_stack_traces_do_not_hide_that_every_request_fails(frames):
+    clusters = [_errors(100, "ERROR request failed")] + [_errors(1000, frame) for frame in frames]
+    finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
+    assert finding.severity == Severity.HIGH
+    assert "100% of all lines" in finding.explanation

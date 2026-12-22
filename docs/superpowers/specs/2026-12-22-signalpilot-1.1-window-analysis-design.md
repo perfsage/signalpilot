@@ -97,8 +97,8 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 | Source | Kind | Window behaviour |
 |---|---|---|
 | Prometheus | historical | Range query over `[baseline_start, end]` at `step_s`. Every point becomes a timeline signal (for regression detection); RCA rules receive **one peak signal per series** inside the analysis window. |
-| Events | historical | Keep events with timestamp in `[baseline_start, end]`. Coverage is `partial` when `baseline_start` is more than 1 h ago. |
-| Logs | historical | Read with `since_seconds = now − baseline_start` and `timestamps=True` (capped by `log_tail_lines`). Lines are split by timestamp into baseline and analysis text for drain3 clustering; lines after `end` are dropped. Coverage is `partial` when the tail cap was hit; only pods that still exist can be read. |
+| Events | historical | Keep events whose first-to-last occurrence overlaps `[baseline_start, end]`; an event still repeating through the window reaches the RCA rules, with the original times in its message and labels. Coverage is `partial` when `baseline_start` is more than 1 h ago. |
+| Logs | historical | Read with `since_seconds = now − baseline_start` and `timestamps=True` (capped by `log_tail_lines`). Lines are split by timestamp into baseline and analysis text for drain3 clustering; lines after `end` are dropped. A container that simply has no logs (HTTP 400/404) makes coverage `partial` without degrading; the analysis is degraded only when every container read fails or on other API errors (401, 403, 5xx, transport). Coverage is `partial` when the tail cap was hit; only pods that still exist can be read. |
 | kube_api, metrics-server, cAdvisor, network | current state | Used only when the window ended within `snapshot_tolerance_s` (default 300 s) of now; otherwise skipped with the reason in coverage. kube_api stamps pod creation time, not event time, so its signals cannot be filtered by window. |
 | Deploy diff + git | context | Included only when the rollout time is inside `[baseline_start, end]`; otherwise coverage says "no rollout inside the window". |
 
@@ -111,6 +111,12 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 **Regression detection.** Before = timeline signals in `[baseline_start, baseline_end)`, after = `[start, end]`, using the existing IQR + z-score detector with no target-name filter (pod scoping already happens in the queries).
 
 **Prometheus range step.** `step_s = max(15, ceil((end − baseline_start) / 600))`, so each series has at most about 600 points. The `rate()` range is `max(4 × step_s, 60)` seconds so short tests are not smoothed away.
+
+**Low values.** Range queries keep every sample, including zeros (severity still follows the thresholds); instant mode keeps skipping values below 1 %. The error ratio uses `(errors or 0 * total) / total` so a pod that has never returned a 5xx has a zero baseline. Error-rate and latency queries are scoped with `pod=~"<deployment>-.*"` like the CPU and memory queries; latency is `histogram_quantile(q, sum by (le, pod) (rate(…)))`.
+
+**Flat baselines.** When the baseline standard deviation is zero the z-score is undefined, so a regression is an increase above a per-metric minimum (`regression_min_delta`: error rate 0.01, throttle 0.05, latency 0.05 s, …). `pct_change` is relative to `max(|before|, minimum)`. IQR filtering is skipped when the IQR is zero.
+
+**Wording and new log patterns.** Without a rollout, findings and the narrative speak of the analysis window and offer no rollback. If baseline logs are empty or truncated, no log pattern is marked new and coverage says so.
 
 ### 4.2 Prometheus fixes (also apply outside window mode)
 

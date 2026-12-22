@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from kubernetes import client
+from kubernetes.client.exceptions import ApiException
 
 from signalpilot.analysis.window import TimeWindow
 from signalpilot.collectors.base import BaseCollector
@@ -25,6 +26,10 @@ from signalpilot.models import (
 _ERROR_RE = re.compile(
     r"(?i)(error|exception|fatal|critical|panic|traceback)"
 )
+# Log API answers that only mean "this container has no logs to give": 400 waiting to start /
+# no previous instance, 404 pod or container gone.
+_NO_LOGS_STATUSES = frozenset({400, 404})
+
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization:\s*\w+\s+)[^\s\r\n]+"
 )
@@ -132,6 +137,11 @@ def _read_pod_log_safe(
     return _decode_log(insecure_api.read_namespaced_pod_log(**kwargs) or "")
 
 
+def _is_unexpected(exc: Exception) -> bool:
+    """Anything but an ordinary "no logs for this container" answer (e.g. 401, 403, 5xx)."""
+    return not (isinstance(exc, ApiException) and exc.status in _NO_LOGS_STATUSES)
+
+
 def _split_timestamped(
     lines: list[str], baseline: TimeWindow, window: TimeWindow
 ) -> tuple[list[str], list[str]]:
@@ -172,6 +182,7 @@ class WindowLogs:
     signals: list[Signal]
     truncated: bool
     failures: list[str]
+    degraded: bool = False
 
 
 class LogsCollector(BaseCollector):
@@ -390,10 +401,13 @@ class LogsCollector(BaseCollector):
         signals: list[Signal] = []
         failures: list[str] = []
         truncated = False
+        unexpected_failure = False
+        attempted = unreadable = 0
         for pod in pod_list.items:
             pod_name = pod.metadata.name
             containers = pod.spec.containers if (pod.spec and pod.spec.containers) else []
             for container in containers:
+                attempted += 1
                 try:
                     raw = _read_pod_log_safe(
                         api,
@@ -407,6 +421,8 @@ class LogsCollector(BaseCollector):
                     )
                 except Exception as exc:
                     failures.append(f"{pod_name}/{container.name}: {exc}")
+                    unreadable += 1
+                    unexpected_failure = unexpected_failure or _is_unexpected(exc)
                     continue
                 lines = raw.splitlines()
                 truncated = truncated or len(lines) >= self._tail_lines
@@ -425,6 +441,7 @@ class LogsCollector(BaseCollector):
             signals=signals,
             truncated=truncated,
             failures=failures,
+            degraded=unexpected_failure or (attempted > 0 and unreadable == attempted),
         )
 
     def signals_from_raw(self, raw: dict[str, str], namespace: str) -> list[Signal]:

@@ -386,6 +386,10 @@ class AnalysisPipeline:
             else []
         )
 
+        if not collected.baseline_reliable:
+            # Without a complete baseline nothing can be said to be new.
+            log_clusters = [c.model_copy(update={"is_new": False}) for c in log_clusters]
+
         deploy_change = None
         if deployment:
             try:

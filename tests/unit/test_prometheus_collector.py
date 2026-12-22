@@ -107,7 +107,7 @@ class TestRangeMode:
         with patch(GET, return_value=_response([])) as get:
             _collector().collect("shop", "api", since_ts=T0, until_ts=T0 + 1800)
         queries = [c.kwargs["params"]["query"] for c in get.call_args_list]
-        assert any(q.startswith("sum by (pod) (rate(http_requests_total") for q in queries)
+        assert any(q.startswith("(sum by (pod) (rate(http_requests_total") for q in queries)
 
     def test_instant_mode_keeps_instant_endpoint(self) -> None:
         with patch(GET, return_value=_response([], "vector")) as get:

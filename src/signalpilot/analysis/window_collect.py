@@ -35,6 +35,7 @@ class WindowCollection:
     errors: list[str]
     succeeded: list[str]
     degraded: bool
+    baseline_reliable: bool = True
 
 
 def collect_for_window(
@@ -82,9 +83,10 @@ def collect_for_window(
 
     prometheus_points = [s for s in result.signals if s.source == SignalSource.PROMETHEUS]
     rca_signals = [
-        s for s in result.signals
+        in_window
+        for s in result.signals
         if s.source != SignalSource.PROMETHEUS
-        and (s.source.value in SNAPSHOT_SOURCES or window.contains(s.ts))
+        and (in_window := _place_in_window(s, window)) is not None
     ]
     rca_signals.extend(peak_per_series(prometheus_points, window))
     errors = list(result.errors)
@@ -95,6 +97,7 @@ def collect_for_window(
 
     baseline_logs = ""
     window_logs = ""
+    baseline_reliable = False
     try:
         collected_logs = logs.collect_window(namespace, deployment, pod_selector, baseline, window, now)
     except Exception as exc:
@@ -104,7 +107,9 @@ def collect_for_window(
         baseline_logs = collected_logs.baseline_text
         window_logs = collected_logs.window_text
         rca_signals.extend(collected_logs.signals)
-        errors.extend(f"logs: {failure}" for failure in collected_logs.failures)
+        if collected_logs.degraded:
+            errors.extend(f"logs: {failure}" for failure in collected_logs.failures)
+        baseline_reliable = bool(baseline_logs.strip()) and not collected_logs.truncated
         coverage.append(_logs_coverage(collected_logs, settings))
 
     return WindowCollection(
@@ -123,7 +128,21 @@ def collect_for_window(
         errors=errors,
         succeeded=list(result.succeeded),
         degraded=bool(errors),
+        baseline_reliable=baseline_reliable,
     )
+
+
+def _place_in_window(signal: Signal, window: TimeWindow) -> Optional[Signal]:
+    """*signal* if the RCA rules should see it, restamped into the window when needed."""
+    if signal.source.value in SNAPSHOT_SOURCES or window.contains(signal.ts):
+        return signal
+    first, last = signal.labels.get("first_seen"), signal.labels.get("last_seen")
+    if not first or not last:
+        return None
+    first_seen = datetime.fromisoformat(first)
+    if first_seen > window.end or datetime.fromisoformat(last) < window.start:
+        return None
+    return signal.model_copy(update={"ts": max(first_seen, window.start)})
 
 
 def _registry_coverage(
@@ -185,6 +204,11 @@ def _logs_coverage(collected: WindowLogs, settings: Settings) -> SourceCoverage:
         notes.append(f"hit the {settings.log_tail_lines}-line tail limit")
     if collected.failures:
         notes.append("could not read " + "; ".join(collected.failures))
+    empty_baseline = not collected.baseline_text.strip()
+    if empty_baseline or collected.truncated:
+        cause = "empty" if empty_baseline else "truncated"
+        notes.append(f"baseline logs are {cause}; new-pattern detection skipped")
     notes.append("only pods that still exist can be read")
-    status: Literal["ok", "partial"] = "partial" if collected.truncated or collected.failures else "ok"
+    partial = collected.truncated or bool(collected.failures) or empty_baseline
+    status: Literal["ok", "partial"] = "partial" if partial else "ok"
     return SourceCoverage(source="logs", status=status, detail="; ".join(notes))

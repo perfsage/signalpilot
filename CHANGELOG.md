@@ -24,6 +24,11 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 ### Changed
 
+- In window analysis without a rollout, findings and the narrative refer to the analysis window, and no rollback is suggested. Log patterns are not marked new when the baseline logs are empty or truncated.
+- A container with no logs to give (waiting to start, image pull failure) no longer marks the analysis as degraded.
+- Range queries keep zero samples, and a flat baseline now counts as a regression when the increase exceeds a per-metric minimum (`regression_min_delta`), so a rise from no errors is reported.
+- Error-rate and latency queries are scoped to `--deployment`.
+- Events that started before or continue after the window are kept when they overlap it.
 - A configured Prometheus URL is never silently replaced by auto-discovered addresses. If it is unreachable, the analysis is degraded and says why.
 - `latency_spike` no longer fires just because latency data exists; it needs a worse p95, a p95 above `latency_p95_threshold_s` or new slow-request log patterns. Improvements are no longer reported as regressions.
 - A Prometheus query failure now raises a clear error and marks the analysis as degraded instead of being ignored. `signalpilot gate` fails on degraded analyses, as it already did for other sources.

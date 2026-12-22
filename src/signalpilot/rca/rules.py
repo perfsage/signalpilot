@@ -429,7 +429,7 @@ def rule_pending_unschedulable(ctx: RcaContext) -> list[Finding]:
 
 
 def rule_code_regression(ctx: RcaContext) -> list[Finding]:
-    """New error log pattern after deploy → code regression."""
+    """New error log pattern → code regression after a deploy, neutral finding otherwise."""
     new_error_clusters = [c for c in ctx.log_clusters if c.is_new]
     if not new_error_clusters:
         return []
@@ -465,27 +465,46 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
         name=ctx.deployment or ctx.namespace,
     )
 
+    count = len(new_error_clusters)
+    if ctx.deploy_change:
+        title = f"Code regression after deploy — {count} new error pattern(s)"
+        explanation = (
+            f"{count} new error log pattern(s) appeared after deployment. "
+            + suspect_info
+            + " These patterns were not present in the baseline window."
+        )
+        fix = Fix(
+            description="Roll back the deployment to previous revision",
+            kind="rollback",
+            kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or 'DEPLOYMENT'}",
+            expected_improvement="Error rate should return to baseline levels",
+        )
+    else:
+        title = f"New error patterns in the analysis window — {count} pattern(s)"
+        explanation = (
+            f"{count} error log pattern(s) seen in the analysis window were not present in the "
+            "baseline. No rollout was found, so check load, dependencies and configuration."
+        )
+        fix = Fix(
+            description="Inspect the new error patterns in the logs",
+            kind="info",
+            kubectl_snippet=(
+                f"kubectl logs -n {ctx.namespace} -l app={ctx.deployment or 'DEPLOYMENT'} "
+                "| grep -i 'error\\|exception'"
+            ),
+            expected_improvement="Identify the source of the new errors",
+        )
+
     return [Finding(
         id=_finding_id(),
-        title=f"Code regression after deploy — {len(new_error_clusters)} new error pattern(s)",
+        title=title,
         severity=Severity.HIGH,
         confidence=confidence,
         blast_radius=0.0,
         target=target,
         evidence=evidence,
-        explanation=(
-            f"{len(new_error_clusters)} new error log pattern(s) appeared after deployment. "
-            f"Most common: '{new_error_clusters[0].template[:100]}' ({new_error_clusters[0].count_after}x)."
-            + suspect_info
-        ),
-        fixes=[
-            Fix(
-                description="Roll back the deployment to previous revision",
-                kind="rollback",
-                kubectl_snippet=f"kubectl rollout undo deployment/{ctx.deployment or 'DEPLOYMENT'}",
-                expected_improvement="New error patterns should disappear",
-            ),
-        ],
+        explanation=explanation,
+        fixes=[fix],
         rule_id="code_regression",
     )]
 

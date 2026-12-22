@@ -819,7 +819,7 @@ body {
     <div class="alert-body">
       <div class="alert-label healthy">System Healthy</div>
       <div class="alert-headline">No significant issues detected</div>
-      <div class="alert-desc">All signals analysed — this deployment appears healthy across all monitored dimensions.</div>
+      <div class="alert-desc">{% if analysis.window %}No findings in the analysis window from the sources listed below.{% else %}All signals analysed — this deployment appears healthy across all monitored dimensions.{% endif %}</div>
     </div>
   </div>
   {% endif %}
@@ -1026,7 +1026,7 @@ body {
   {% if not findings %}
   <div class="healthy-card">
     <div class="healthy-icon">✅</div>
-    <div class="healthy-title">Deployment Healthy</div>
+    <div class="healthy-title">{% if analysis.window %}No Findings In This Window{% else %}Deployment Healthy{% endif %}</div>
     <div class="healthy-desc">No significant anomalies found across {{ analysis.sources_used | length }} data source(s). Keep monitoring.</div>
   </div>
   {% else %}

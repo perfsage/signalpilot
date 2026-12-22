@@ -136,7 +136,8 @@ class TestLogsCoverage:
     def test_log_failures_mark_partial_and_degraded(self) -> None:
         registry = _registry(["events", "prometheus"], CollectionResult(succeeded=["events", "prometheus"]))
         window_logs = WindowLogs(
-            baseline_text="a", window_text="b", signals=[], truncated=True, failures=["api-1/app: 404"]
+            baseline_text="a", window_text="b", signals=[], truncated=True, failures=["api-1/app: 404"],
+            degraded=True,
         )
         out = _run(registry, _logs(window_logs), now=T(17))
         logs_coverage = {c.source: c for c in out.coverage}["logs"]

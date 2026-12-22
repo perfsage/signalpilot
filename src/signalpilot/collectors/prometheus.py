@@ -50,6 +50,16 @@ def _selector(namespace: str, deployment: Optional[str]) -> str:
     return selector
 
 
+def _workload_name(metric: dict[str, str], deployment: Optional[str]) -> str:
+    """The queried deployment, else the one implied by the series' labels."""
+    return (
+        deployment
+        or metric.get("deployment")
+        or metric.get("pod", "").rsplit("-", 2)[0]
+        or "unknown"
+    )
+
+
 def _points(results: list[dict[str, Any]], *, ranged: bool) -> list[Point]:
     """Flatten instant or range results into (labels, sample time, value), skipping NaN/Inf."""
     points: list[Point] = []
@@ -120,6 +130,7 @@ class PrometheusCollector(BaseCollector):
                 raise PrometheusQueryError(self.unavailable_reason)
             return []
 
+        ranged = since_ts is not None and until_ts is not None
         if since_ts is not None and until_ts is not None:
             range_start, range_end = since_ts, until_ts
             step_s = choose_step(
@@ -136,11 +147,14 @@ class PrometheusCollector(BaseCollector):
             def fetch(promql: str) -> list[Point]:
                 return _points(self.query(promql), ranged=False)
 
+        # Range mode keeps every sample so a rise from zero has a baseline to compare with.
+        floor = 0.0 if ranged else 0.01
+
         signals: list[Signal] = []
-        signals.extend(self._collect_cpu_throttle(namespace, deployment, fetch, rate_range))
+        signals.extend(self._collect_cpu_throttle(namespace, deployment, fetch, rate_range, floor))
         signals.extend(self._collect_mem_working_set(namespace, deployment, fetch))
-        signals.extend(self._collect_error_rate(namespace, fetch, rate_range))
-        signals.extend(self._collect_latency(namespace, fetch, rate_range))
+        signals.extend(self._collect_error_rate(namespace, deployment, fetch, rate_range, floor))
+        signals.extend(self._collect_latency(namespace, deployment, fetch, rate_range, ranged))
         return signals
 
     def query(self, promql: str) -> list[dict[str, Any]]:
@@ -191,7 +205,7 @@ class PrometheusCollector(BaseCollector):
         return result
 
     def _collect_cpu_throttle(
-        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, floor: float
     ) -> list[Signal]:
         selector = _selector(namespace, deployment)
         promql = (
@@ -200,7 +214,7 @@ class PrometheusCollector(BaseCollector):
         )
         signals: list[Signal] = []
         for metric, ts, value in fetch(promql):
-            if value < 0.01:
+            if value < floor:
                 continue
             severity = Severity.HIGH if value > 0.3 else Severity.MEDIUM if value > 0.1 else Severity.INFO
             signals.append(Signal(
@@ -241,20 +255,28 @@ class PrometheusCollector(BaseCollector):
             ))
         return signals
 
-    def _collect_error_rate(self, namespace: str, fetch: Fetch, rate_range: str) -> list[Signal]:
+    def _collect_error_rate(
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, floor: float
+    ) -> list[Signal]:
         """HTTP 5xx ratio per pod, if application request counters exist."""
-        selector = f'namespace="{namespace}"'
-        queries = [
-            f'sum by (pod) (rate({metric}{{status=~"5..",{selector}}}[{rate_range}])) / '
-            f"sum by (pod) (rate({metric}{{{selector}}}[{rate_range}]))"
-            for metric in ("http_requests_total", "requests_total")
-        ]
+        selector = _selector(namespace, deployment)
+        queries: list[str] = []
+        for counter in ("http_requests_total", "requests_total"):
+            total = f"sum by (pod) (rate({counter}{{{selector}}}[{rate_range}]))"
+            errors = f'sum by (pod) (rate({counter}{{status=~"5..",{selector}}}[{rate_range}]))'
+            # A pod that never returned a 5xx has no error series; "or 0 * total" makes it 0.
+            queries.append(f"({errors} or 0 * {total}) / {total}")
         signals: list[Signal] = []
         for promql in queries:
             for metric, ts, value in fetch(promql):
-                if value < 0.01:
+                if value < floor:
                     continue
-                severity = Severity.CRITICAL if value > 0.5 else Severity.HIGH if value > 0.1 else Severity.MEDIUM
+                severity = (
+                    Severity.CRITICAL if value > 0.5
+                    else Severity.HIGH if value > 0.1
+                    else Severity.MEDIUM if value >= 0.01
+                    else Severity.INFO
+                )
                 signals.append(Signal(
                     ts=ts,
                     source=SignalSource.PROMETHEUS,
@@ -262,7 +284,7 @@ class PrometheusCollector(BaseCollector):
                     severity=severity,
                     target=Target(
                         kind="Deployment", namespace=namespace,
-                        name=metric.get("pod", "").rsplit("-", 2)[0] or "unknown",
+                        name=_workload_name(metric, deployment),
                     ),
                     value=value,
                     message=f"HTTP error rate: {value:.1%}",
@@ -271,17 +293,22 @@ class PrometheusCollector(BaseCollector):
                 break
         return signals
 
-    def _collect_latency(self, namespace: str, fetch: Fetch, rate_range: str) -> list[Signal]:
+    def _collect_latency(
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, ranged: bool
+    ) -> list[Signal]:
         """p95/p99 latency from request duration histograms, if they exist."""
-        selector = f'namespace="{namespace}"'
+        selector = _selector(namespace, deployment)
         signals: list[Signal] = []
         for quantile, kind in (("0.95", SignalKind.LATENCY_P95), ("0.99", SignalKind.LATENCY_P99)):
             label = "95" if quantile == "0.95" else "99"
             for bucket in ("http_request_duration_seconds_bucket", "request_duration_seconds_bucket"):
-                promql = f"histogram_quantile({quantile}, rate({bucket}{{{selector}}}[{rate_range}]))"
+                promql = (
+                    f"histogram_quantile({quantile}, sum by (le, pod) "
+                    f"(rate({bucket}{{{selector}}}[{rate_range}])))"
+                )
                 found: list[Signal] = []
                 for metric, ts, value in fetch(promql):
-                    if value <= 0:
+                    if value <= 0 and not ranged:
                         continue
                     severity = Severity.HIGH if value > 1.0 else Severity.MEDIUM if value > 0.5 else Severity.INFO
                     found.append(Signal(
@@ -291,7 +318,7 @@ class PrometheusCollector(BaseCollector):
                         severity=severity,
                         target=Target(
                             kind="Deployment", namespace=namespace,
-                            name=metric.get("deployment") or "unknown",
+                            name=_workload_name(metric, deployment),
                         ),
                         value=value,
                         message=f"Latency p{label}: {value * 1000:.0f}ms",

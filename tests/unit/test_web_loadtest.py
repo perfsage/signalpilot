@@ -293,11 +293,13 @@ users:
     def in_cluster(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from kubernetes.config import incluster_config
 
-        token = tmp_path / "token"
+        token, ca = tmp_path / "token", tmp_path / "ca.crt"
         token.write_text("t")
+        ca.write_text("c")
         monkeypatch.setenv(incluster_config.SERVICE_HOST_ENV_NAME, "10.0.0.1")
         monkeypatch.setenv(incluster_config.SERVICE_PORT_ENV_NAME, "443")
         monkeypatch.setattr(incluster_config, "SERVICE_TOKEN_FILENAME", str(token))
+        monkeypatch.setattr(incluster_config, "SERVICE_CERT_FILENAME", str(ca))
 
     def test_current_context_of_the_configured_kubeconfig(self, kubeconfig: str) -> None:
         assert sampled_kube_context(Settings(kubeconfig=kubeconfig)) == "lab"
@@ -309,11 +311,20 @@ users:
         assert sampled_kube_context(Settings(kubeconfig=kubeconfig)) == "lab"
 
     def test_in_cluster_has_no_context(self, in_cluster: None, kubeconfig: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("KUBECONFIG", kubeconfig)
+        monkeypatch.setattr("kubernetes.config.kube_config.KUBE_CONFIG_DEFAULT_LOCATION", kubeconfig)
         assert sampled_kube_context(Settings(kube_context="prod")) is None
 
+    def test_incomplete_in_cluster_setup_falls_back_to_the_kubeconfig(
+        self, in_cluster: None, kubeconfig: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from kubernetes.config import incluster_config
+
+        monkeypatch.setattr(incluster_config, "SERVICE_CERT_FILENAME", str(tmp_path / "no-ca"))
+        monkeypatch.setattr("kubernetes.config.kube_config.KUBE_CONFIG_DEFAULT_LOCATION", kubeconfig)
+        assert sampled_kube_context(Settings()) == "lab"
+
     def test_unknown_without_a_kubeconfig(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "missing"))
+        monkeypatch.setattr("kubernetes.config.kube_config.KUBE_CONFIG_DEFAULT_LOCATION", str(tmp_path / "missing"))
         assert sampled_kube_context(Settings()) is None
 
 

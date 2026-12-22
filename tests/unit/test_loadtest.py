@@ -193,6 +193,28 @@ class TestAccumulator:
         }
         assert whole.samples == 2
 
+    def test_rising_levels_do_not_use_up_the_signal_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from signalpilot.analysis import loadtest
+
+        monkeypatch.setattr(loadtest, "MAX_SAMPLED_SIGNALS", 20)
+        monkeypatch.setattr(loadtest, "MAX_SAMPLE_HISTORY", 50)
+        acc = SampleAccumulator(interval_s=5, max_log_bytes=1_000)
+        for i in range(200):
+            at = NOW + timedelta(seconds=5 * i)
+            acc.add(SampleBatch(signals=[
+                sig(SignalKind.MEM_USAGE, f"api-{n}", source=SignalSource.METRICS_SERVER, value=float(i), ts=at)
+                for n in range(10)
+            ], logs={}, failures=[]), read_at=at)
+        late = NOW + timedelta(seconds=1000)
+        acc.add(SampleBatch(signals=[sig(SignalKind.OOM_KILLED, "api-new", ts=late)], logs={}, failures=[]),
+                read_at=late)
+
+        evidence = acc.evidence()
+        assert any(s.kind == SignalKind.OOM_KILLED and s.target.name == "api-new" for s in evidence.signals)
+        peaks = {s.target.name: s.value for s in evidence.signals if s.kind == SignalKind.MEM_USAGE}
+        assert peaks == {f"api-{n}": 199.0 for n in range(10)}
+        assert not any("limit" in f for f in evidence.failures)
+
     def test_sampling_covers_the_window_only_if_it_began_before_the_end(self) -> None:
         empty = SampledEvidence(signals=[], logs={}, samples=0, interval_s=10, failures=[])
         assert not empty.covers(WINDOW)
@@ -425,6 +447,22 @@ class TestManager:
         assert mgr.end(run.run_id, None).state == "failed"
         assert not analyse.options
         assert mgr.start(context(run_id="second"))[1]
+
+    def test_an_end_near_the_server_time_keeps_the_last_readings(self) -> None:
+        """A producer clock slightly behind the server's must not drop the run's last readings."""
+        clock, analyse = Clock(), Recorder()
+        sampler = FakeSampler()
+        mgr = manager(sampler, analyse, clock)
+        run, _ = mgr.start(context())
+        wait_for(lambda: sampler.calls >= 1)
+        clock.now = NOW + timedelta(minutes=10)
+        calls = sampler.calls
+        wait_for(lambda: sampler.calls >= calls + 2)
+        mgr.end(run.run_id, {"end": "2026-12-22T18:09:30Z"})
+        assert analyse.done.wait(5)
+        samples = analyse.options[0].samples
+        assert samples is not None and samples.samples >= calls + 2
+        assert analyse.options[0].window == TimeWindow(NOW, NOW + timedelta(minutes=9, seconds=30))
 
     def test_an_earlier_explicit_end_uses_only_readings_up_to_it(self) -> None:
         clock, analyse = Clock(), Recorder()

@@ -40,7 +40,11 @@ PEAK_KINDS = frozenset({
     SignalKind.MEM_WORKING_SET,
     SignalKind.DISK_PRESSURE,
 })
+# Distinct series (pod state, level, event) kept per run.
 MAX_SAMPLED_SIGNALS = 50_000
+# Readings kept beyond the first of each series (state changes, new peaks); once spent, the
+# newest reading replaces the last kept one, so only the precision of an earlier end degrades.
+MAX_SAMPLE_HISTORY = 200_000
 
 RunState = Literal["running", "analysing", "done", "failed"]
 
@@ -114,7 +118,8 @@ class SampleAccumulator:
         self._max_log_bytes = max_log_bytes
         self._log_bytes = 0
         self._reads: list[datetime] = []
-        self._stored = 0
+        self._series = 0
+        self._history = 0
         self._peaks: dict[tuple[str, str, str, str, str], list[_Reading]] = {}
         self._states: dict[tuple[str, str, str, str, str], list[_Reading]] = {}
         self._events: dict[tuple[str, str, str, str], Signal] = {}
@@ -150,34 +155,42 @@ class SampleAccumulator:
             if failure not in self._failures and len(self._failures) < 20:
                 self._failures.append(failure)
 
+    def _new_series(self) -> bool:
+        if self._series >= MAX_SAMPLED_SIGNALS:
+            self._dropped_signals = True
+            return False
+        self._series += 1
+        return True
+
     def _add_signal(self, signal: Signal, at: datetime) -> None:
         if signal.source == SignalSource.EVENTS:
             key = event_key(signal)
             known = self._events.get(key)
-            if known is None:
-                if self._stored >= MAX_SAMPLED_SIGNALS:
-                    self._dropped_signals = True
-                    return
-                self._stored += 1
+            if known is None and not self._new_series():
+                return
             if known is None or signal.labels.get("last_seen", "") >= known.labels.get("last_seen", ""):
                 self._events[key] = signal
             return
         key = _state_key(signal)
         peak = signal.kind in PEAK_KINDS and signal.value is not None
-        history = (self._peaks if peak else self._states).get(key)
-        if history:
-            last = history[-1][1]
-            if peak and (signal.value or 0.0) <= (last.value or 0.0):
-                return
-            if not peak and (signal.value, signal.severity, signal.message) == (
-                last.value, last.severity, last.message
-            ):
-                return
-        if self._stored >= MAX_SAMPLED_SIGNALS:
-            self._dropped_signals = True
+        table = self._peaks if peak else self._states
+        history = table.get(key)
+        if history is None:
+            if self._new_series():
+                table[key] = [(at, signal)]
             return
-        self._stored += 1
-        (self._peaks if peak else self._states).setdefault(key, []).append((at, signal))
+        last = history[-1][1]
+        if peak and (signal.value or 0.0) <= (last.value or 0.0):
+            return
+        if not peak and (signal.value, signal.severity, signal.message) == (
+            last.value, last.severity, last.message
+        ):
+            return
+        if self._history < MAX_SAMPLE_HISTORY:
+            self._history += 1
+            history.append((at, signal))
+        else:
+            history[-1] = (at, signal)
 
     def evidence(self, cutoff: Optional[datetime] = None) -> SampledEvidence:
         """What was read up to *cutoff* (everything when None): the last state, the highest level."""
@@ -350,6 +363,8 @@ class LoadTestRun:
     analysis_id: Optional[str] = None
     error: Optional[str] = None
     end: Optional[datetime] = None
+    # Readings taken up to this server time are evidence for the run.
+    cutoff: Optional[datetime] = None
     stop: threading.Event = field(default_factory=threading.Event)
     sampler_thread: Optional[threading.Thread] = None
 
@@ -464,6 +479,11 @@ class LoadTestManager:
             if run.state != "running":
                 return run
             end = self._end_time(run, body)
+            now = self._now()
+            # An end close to the server's time is "now" by another clock: keep the last
+            # readings. Only a clearly earlier end cuts them, one interval after it.
+            base = now if end >= now - FUTURE_TOLERANCE else end
+            run.cutoff = base + timedelta(seconds=self._interval_s)
             run.end = end
             run.state = "analysing"
             run.analysis_id = uuid.uuid4().hex[:12]
@@ -559,8 +579,7 @@ class LoadTestManager:
                 window=TimeWindow(run.start, run.end),
                 run_id=run.run_id,
                 analysis_id=run.analysis_id,
-                # A reading taken up to one interval after the end still shows the state at the end.
-                samples=run.accumulator.evidence(cutoff=run.end + timedelta(seconds=self._interval_s)),
+                samples=run.accumulator.evidence(cutoff=run.cutoff),
             )
             # Only the status is needed from now on; do not keep the samples of finished runs.
             run.accumulator = SampleAccumulator(self._interval_s, 0)

@@ -87,6 +87,10 @@ class TestRedactSecrets:
         assert leak not in redacted
         assert "[REDACTED]" in redacted
 
+    def test_missing_secret_names_stay_readable(self):
+        raw = 'Error: secret "db-credentials" not found'
+        assert redact_secrets(raw) == raw
+
     def test_redaction_keeps_the_rest_of_a_json_line(self):
         raw = '{"password": "hunter2hunter2", "user": "bob"}'
         assert redact_secrets(raw) == '{"password": [REDACTED], "user": "bob"}'

@@ -106,13 +106,11 @@ def _load_report_html(analysis_id: str) -> Optional[str]:
 
 
 def _load_kube() -> None:
-    """Load kubeconfig (in-cluster first, then local)."""
-    from kubernetes import config as kube_config
+    """Load the cluster the collectors use (configured kubeconfig, in-cluster, then local)."""
+    from signalpilot.collectors.kube_api import _load_kube_config
+    from signalpilot.config import get_settings
 
-    try:
-        kube_config.load_incluster_config()
-    except Exception:
-        kube_config.load_kube_config()
+    _load_kube_config(get_settings())
 
 
 def _host_name(netloc: str) -> Optional[str]:
@@ -252,6 +250,7 @@ def sampled_kube_context(settings: "Settings") -> Optional[str]:
         os.environ.get(incluster_config.SERVICE_HOST_ENV_NAME)
         and os.environ.get(incluster_config.SERVICE_PORT_ENV_NAME)
         and os.path.exists(incluster_config.SERVICE_TOKEN_FILENAME)
+        and os.path.exists(incluster_config.SERVICE_CERT_FILENAME)
     ):
         return None
     if settings.kube_context:

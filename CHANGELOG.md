@@ -24,7 +24,7 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 [1.2.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.2.0
 
-## [1.1.0] - 2027-01
+## [1.1.0] - 2026-12-22
 
 ### Added
 

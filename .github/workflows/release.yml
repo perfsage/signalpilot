@@ -37,10 +37,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14        # Apple Silicon hosted runner
+          - os: macos-latest    # Apple Silicon hosted runner
             goos: darwin
             goarch: arm64
-          - os: macos-13        # Intel hosted runner
+          - os: macos-15-intel  # Intel hosted runner
             goos: darwin
             goarch: amd64
           - os: ubuntu-24.04

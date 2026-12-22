@@ -769,3 +769,40 @@ def test_python_tracebacks_do_not_hide_that_every_request_fails():
     finding = rule_uncompared_errors(make_ctx(log_clusters=clusters, deploy_change=ROLLOUT))[0]
     assert finding.severity == Severity.HIGH
     assert "continuation_after" not in clusters[0].model_dump()
+
+
+def _new_errors() -> LogCluster:
+    return LogCluster(fingerprint="e", template="ERROR db down", count_before=0, count_after=5, is_new=True)
+
+
+@pytest.mark.parametrize(
+    ("rule", "ctx_kwargs"),
+    [
+        (rule_code_regression, {"log_clusters": [_new_errors()]}),
+        (rule_uncompared_errors, {"log_clusters": [_errors(287, "ERROR db down")]}),
+        (rule_latency_spike, {"log_clusters": [
+            LogCluster(fingerprint="s", template="slow query", count_before=0, count_after=5, is_new=True),
+        ]}),
+    ],
+)
+def test_a_namespace_wide_finding_never_names_a_deployment_after_the_namespace(rule, ctx_kwargs):
+    finding = rule(make_ctx(**ctx_kwargs))[0]
+    assert finding.target == Target(kind="Namespace", namespace="ns", name="ns")
+    assert "DEPLOYMENT" not in finding.fixes[0].kubectl_snippet
+
+
+def test_new_errors_without_a_deployment_point_at_the_pod_that_logged_them():
+    ctx = make_ctx(
+        log_clusters=[_new_errors()],
+        signals=[
+            make_sig(SignalKind.LOG_ERROR_RATE, name="quiet-pod", value=0.0),
+            make_sig(SignalKind.LOG_ERROR_RATE, name="api-7d9f-x2", value=4.0),
+        ],
+    )
+    snippet = rule_code_regression(ctx)[0].fixes[0].kubectl_snippet
+    assert snippet.startswith("kubectl logs -n ns api-7d9f-x2 --all-containers ")
+
+
+def test_a_rollback_command_names_the_namespace():
+    ctx = make_ctx(log_clusters=[_new_errors()], deploy_change=ROLLOUT, deployment="api")
+    assert rule_code_regression(ctx)[0].fixes[0].kubectl_snippet == "kubectl rollout undo deployment/api -n ns"

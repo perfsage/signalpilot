@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from signalpilot.collectors.kube_api import KubeApiCollector
+from signalpilot.kubernetes.pod_selector import PodSelector
 from signalpilot.models import Severity, SignalKind
 from tests.unit.conftest_k8s import make_pod_list
 
@@ -112,7 +113,8 @@ class TestKubeApiCollector:
     def test_deployment_label_selector_passed(self):
         """When deployment is specified, label_selector is forwarded to the API."""
         collector, mock_api = _make_collector_with_mock("pods_healthy.json")
-        collector.collect("default", deployment="api-server")
+        selector = PodSelector(namespace="default", deployment="api-server", label_selector="app=api-server")
+        collector.collect("default", deployment="api-server", pod_selector=selector)
         mock_api.list_namespaced_pod.assert_called_once_with(
             namespace="default", label_selector="app=api-server"
         )

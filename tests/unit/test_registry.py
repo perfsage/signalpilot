@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from signalpilot.collectors.registry import CollectorRegistry, InsufficientDataError
+from signalpilot.kubernetes.pod_selector import PodSelector
 from signalpilot.models import Severity, Signal, SignalKind, SignalSource, Target
 
 
@@ -33,7 +34,8 @@ class TestCollectorRegistry:
         logs.collect.return_value = [_signal()]
         reg._collectors = [kube, events, logs]
 
-        result = reg.collect_all("ns", "my-deploy")
+        selector = PodSelector(namespace="ns", deployment="my-deploy")
+        result = reg.collect_all("ns", "my-deploy", pod_selector=selector)
         assert len(result.signals) == 2
         assert set(result.succeeded) == {"kube_api", "events", "logs"}
 

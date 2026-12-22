@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from signalpilot.collectors.kube_api import KubeApiCollector
 from signalpilot.models import Severity, SignalKind
@@ -174,3 +177,85 @@ def test_a_crash_looping_container_is_not_reported_as_a_probe_failure():
 def test_a_running_container_that_is_not_ready_is_a_probe_failure():
     kinds = _collect_pod("Running", [_SCHEDULED, _NOT_READY], {"running": {"started_at": None}})
     assert kinds == [SignalKind.PROBE_FAILURE]
+
+
+def _waiting(reason: str, message: str = "") -> dict:
+    return {"running": None, "waiting": {"reason": reason, "message": message}, "terminated": None}
+
+
+def _status(name: str, state: dict, restart_count: int = 0) -> dict:
+    return {"name": name, "ready": False, "restart_count": restart_count, "last_state": None, "state": state}
+
+
+def _signals(containers: list[dict], init: list[dict] | None = None, created: str = "2024-06-01T13:00:00Z") -> list:
+    collector = KubeApiCollector()
+    collector._api = MagicMock()
+    collector._api.list_namespaced_pod.return_value = make_pod_list({"items": [{
+        "metadata": {"name": "p", "namespace": "default", "creation_timestamp": created},
+        "spec": {"containers": []},
+        "status": {
+            "phase": "Pending",
+            "conditions": [_SCHEDULED, _NOT_READY],
+            "container_statuses": containers,
+            "init_container_statuses": init or [],
+        },
+    }]})
+    return collector.collect("default")
+
+
+def _summary(signals: list) -> list[tuple]:
+    return [(s.kind, s.target.container) for s in signals]
+
+
+@pytest.mark.parametrize("reason", ["ImagePullBackOff", "ErrImagePull", "InvalidImageName"])
+def test_an_init_container_that_cannot_pull_its_image_is_reported(reason: str) -> None:
+    signals = _signals([_status("app", _waiting("PodInitializing"))], init=[_status("setup", _waiting(reason))])
+    assert _summary(signals) == [(SignalKind.IMAGE_PULL_ERROR, "setup")]
+
+
+def test_an_invalid_image_name_is_an_image_error() -> None:
+    assert _summary(_signals([_status("app", _waiting("InvalidImageName"))])) == [
+        (SignalKind.IMAGE_PULL_ERROR, "app")
+    ]
+
+
+@pytest.mark.parametrize("reason", ["CreateContainerConfigError", "CreateContainerError", "RunContainerError"])
+def test_a_container_that_cannot_start_is_reported_with_its_reason(reason: str) -> None:
+    signals = _signals([_status("app", _waiting(reason, "image will run as root"))])
+    assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
+    assert signals[0].message == f"Container app cannot start: {reason}: image will run as root"
+
+
+def test_an_init_container_that_cannot_start_is_reported() -> None:
+    signals = _signals(
+        [_status("app", _waiting("PodInitializing"))],
+        init=[_status("setup", _waiting("CreateContainerConfigError"))],
+    )
+    assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "setup")]
+
+
+@pytest.mark.parametrize("reason", ["ContainerCreating", "PodInitializing"])
+def test_normal_start_up_is_reported_only_once_it_is_stuck(reason: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    assert _signals([_status("app", _waiting(reason))], created=now) == []
+    stuck = _signals([_status("app", _waiting(reason))])
+    assert _summary(stuck) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
+
+
+def test_a_failed_pod_is_reported_with_its_exit_code_not_as_a_probe_failure() -> None:
+    collector = KubeApiCollector()
+    collector._api = MagicMock()
+    collector._api.list_namespaced_pod.return_value = make_pod_list({"items": [{
+        "metadata": {"name": "job-1", "namespace": "default", "creation_timestamp": "2024-06-01T13:00:00Z"},
+        "spec": {"containers": []},
+        "status": {
+            "phase": "Failed",
+            "conditions": [_SCHEDULED, _NOT_READY],
+            "container_statuses": [_status("app", {
+                "running": None, "waiting": None, "terminated": {"reason": "Error", "exit_code": 1},
+            })],
+        },
+    }]})
+    signals = collector.collect("default")
+    assert _summary(signals) == [(SignalKind.CONTAINER_UNAVAILABLE, "app")]
+    assert signals[0].message == "Container app failed: Error (exit code 1)"

@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from signalpilot.models import (
     CommitInfo,
     DeployChange,
@@ -21,6 +23,7 @@ from signalpilot.rca.rules import (
     _parse_mem,
     rule_code_regression,
     rule_configmap_error,
+    rule_container_unavailable,
     rule_cpu_throttled,
     rule_crash_loop,
     rule_image_pull_error,
@@ -30,6 +33,7 @@ from signalpilot.rca.rules import (
     rule_oom_killed,
     rule_pending_unschedulable,
     rule_probe_failure,
+    rule_service_endpoints,
     rule_uncompared_errors,
 )
 
@@ -560,3 +564,122 @@ class TestRuleUncomparedErrors:
     def test_silent_for_lines_that_are_not_errors(self):
         cluster = self._cluster(287, template="INFO request served")
         assert rule_uncompared_errors(make_ctx(log_clusters=[cluster])) == []
+
+
+def _service_sig(name: str = "api-svc") -> Signal:
+    return Signal(
+        type="signal", ts=T0, source=SignalSource.KUBE_API,
+        kind=SignalKind.PROBE_FAILURE, severity=Severity.HIGH,
+        target=Target(kind="Service", namespace="ns", name=name),
+        value=2.0, message=f"Endpoint {name}: 2 not-ready address(es)",
+    )
+
+
+class TestRuleContainerUnavailable:
+    def test_pods_stuck_for_the_same_reason_share_one_finding(self):
+        message = "Container app cannot start: CreateContainerConfigError: image will run as root (pod: {})"
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name=pod, msg=message.format(pod))
+            for pod in ("a-pod", "b-pod")
+        ])
+        findings = rule_container_unavailable(ctx)
+        assert [f.target.name for f in findings] == ["a-pod"]
+        assert "CreateContainerConfigError" in findings[0].explanation
+        assert "2 pods: a-pod, b-pod" in findings[0].explanation
+        assert findings[0].severity == Severity.HIGH
+        assert findings[0].fixes[0].kubectl_snippet == "kubectl describe pod -n ns a-pod"
+
+    def test_different_reasons_get_their_own_findings(self):
+        ctx = make_ctx(signals=[
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod", msg="Pod a-pod failed: Evicted"),
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="b-pod", msg="Pod b-pod failed: Evicted"),
+            make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="c-pod", msg="Container app failed: Error (exit code 1)"),
+        ])
+        assert [f.target.name for f in rule_container_unavailable(ctx)] == ["a-pod", "c-pod"]
+
+    def test_the_pod_already_explained_by_a_missing_configmap_is_not_repeated(self):
+        event = Signal(
+            type="signal", ts=T0, source=SignalSource.EVENTS,
+            kind=SignalKind.EVENT, severity=Severity.HIGH,
+            target=Target(kind="Pod", namespace="ns", name="a-pod"),
+            message='FailedMount: configmap "settings" not found',
+        )
+        ctx = make_ctx(signals=[make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod"), event])
+        assert rule_container_unavailable(ctx) == []
+
+
+class TestServiceSignals:
+    def test_a_service_is_never_reported_as_a_pod_with_a_failing_probe(self):
+        assert rule_probe_failure(make_ctx(signals=[_service_sig()])) == []
+
+    def test_not_ready_endpoints_are_reported_when_nothing_else_explains_them(self):
+        finding = rule_service_endpoints(make_ctx(signals=[_service_sig()]))[0]
+        assert finding.target.kind == "Service"
+        assert finding.fixes[0].kubectl_snippet == "kubectl get endpoints -n ns api-svc"
+
+    def test_not_ready_endpoints_are_not_repeated_beside_a_container_problem(self):
+        ctx = make_ctx(signals=[_service_sig(), make_sig(SignalKind.CRASH_LOOP)])
+        assert rule_service_endpoints(ctx) == []
+
+
+@pytest.mark.parametrize("pod", ["kafka-broker-2", "node-exporter-x7k2p", "single-pod"])
+def test_commands_never_guess_a_deployment_for_pods_of_other_workloads(pod):
+    ctx = make_ctx(signals=[make_sig(SignalKind.OOM_KILLED, name=pod)])
+    assert " deployment DEPLOYMENT -n ns " in rule_oom_killed(ctx)[0].fixes[0].kubectl_snippet
+
+
+@pytest.mark.parametrize(
+    ("rule", "kind"),
+    [(rule_image_pull_error, SignalKind.IMAGE_PULL_ERROR), (rule_init_container_fail, SignalKind.CRASH_LOOP)],
+)
+def test_evidence_never_comes_from_another_pod(rule, kind):
+    ctx = make_ctx(signals=[
+        make_sig(kind, name="mine", msg="x [init:fail]"),
+        make_sig(SignalKind.PENDING_POD, name="other"),
+        make_sig(SignalKind.PROBE_FAILURE, name="other"),
+    ])
+    assert {e.target.name for e in rule(ctx)[0].evidence} == {"mine"}
+
+
+def _event(pod: str, message: str) -> Signal:
+    return Signal(
+        type="signal", ts=T0, source=SignalSource.EVENTS,
+        kind=SignalKind.EVENT, severity=Severity.HIGH,
+        target=Target(kind="Pod", namespace="ns", name=pod),
+        message=message,
+    )
+
+
+def test_a_failed_mount_of_something_else_is_not_called_a_missing_configmap():
+    event = _event("a-pod", 'FailedMount: MountVolume.SetUp failed for volume "v" : hostPath type check failed')
+    assert rule_configmap_error(make_ctx(signals=[event])) == []
+
+
+def test_missing_configmap_keeps_to_the_evidence_of_its_own_pod():
+    event = _event("a-pod", 'FailedMount: configmap "settings" not found')
+    finding = rule_configmap_error(make_ctx(signals=[
+        event,
+        make_sig(SignalKind.CRASH_LOOP, name="other-pod"),
+        make_sig(SignalKind.PENDING_POD, name="third-pod"),
+    ]))[0]
+    assert finding.evidence == [event]
+    assert finding.fixes[0].kubectl_snippet == "kubectl describe pod -n ns a-pod"
+
+
+def test_every_pod_that_cannot_pull_its_image_is_named():
+    finding = rule_image_pull_error(make_ctx(signals=[
+        make_sig(SignalKind.IMAGE_PULL_ERROR, name=pod) for pod in ("a-pod", "b-pod", "c-pod")
+    ]))[0]
+    assert "3 pods: a-pod, b-pod, c-pod" in finding.explanation
+
+
+def test_a_stuck_container_is_explained_by_the_latest_event_of_its_pod():
+    event = _event("a-pod", "FailedMount: hostPath type check failed")
+    finding = rule_container_unavailable(make_ctx(signals=[
+        make_sig(SignalKind.CONTAINER_UNAVAILABLE, name="a-pod", msg="Container app cannot start: ContainerCreating"),
+        event,
+        _event("other-pod", "BackOff: something else"),
+        _event("a-pod", "Pulled: image already present").model_copy(update={"severity": Severity.INFO}),
+    ]))[0]
+    assert "FailedMount: hostPath type check failed" in finding.explanation
+    assert finding.evidence[-1] == event

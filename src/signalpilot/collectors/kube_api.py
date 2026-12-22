@@ -19,6 +19,32 @@ from signalpilot.models import (
     Target,
 )
 
+IMAGE_ERROR_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName")
+START_UP_REASONS = ("ContainerCreating", "PodInitializing")
+# A pod still starting up after this long is reported as stuck.
+START_UP_GRACE_S = 300
+
+
+def _waiting_signal(status, target: Target, ts: datetime, stuck: bool, label: str) -> Optional[Signal]:
+    """The signal for a waiting container, or None while it is starting up normally.
+
+    CrashLoopBackOff is handled by the caller, which has the restart history.
+    """
+    waiting = getattr(getattr(status, "state", None), "waiting", None)
+    reason = (getattr(waiting, "reason", None) or "") if waiting else ""
+    if not reason or reason == "CrashLoopBackOff" or (reason in START_UP_REASONS and not stuck):
+        return None
+    if reason in IMAGE_ERROR_REASONS:
+        kind, message = SignalKind.IMAGE_PULL_ERROR, f"{label} {status.name}: {reason}"
+    else:
+        detail = getattr(waiting, "message", None)
+        kind = SignalKind.CONTAINER_UNAVAILABLE
+        message = f"{label} {status.name} cannot start: {reason}" + (f": {detail[:200]}" if detail else "")
+    return Signal(
+        ts=ts, source=SignalSource.KUBE_API, kind=kind, severity=Severity.HIGH,
+        target=target, message=message,
+    )
+
 
 def _parse_ts(ts) -> datetime:
     """Coerce various timestamp representations to an aware datetime."""
@@ -96,6 +122,8 @@ class KubeApiCollector(BaseCollector):
             conditions = (pod.status.conditions if pod.status else None) or []
             cs_list = (pod.status.container_statuses if pod.status else None) or []
 
+            stuck = (datetime.now(timezone.utc) - pod_ts).total_seconds() > START_UP_GRACE_S
+
             # Pending pods that the scheduler has not placed. A placed pod that is still
             # Pending is waiting on a container, which the checks below report.
             phase = (pod.status.phase if pod.status else None) or ""
@@ -151,7 +179,10 @@ class KubeApiCollector(BaseCollector):
                 for cs in cs_list
             )
             for cond in conditions:
-                if cond.type == "ContainersReady" and cond.status == "False" and (running_unready or not cs_list):
+                if (
+                    cond.type == "ContainersReady" and cond.status == "False"
+                    and phase != "Failed" and (running_unready or not cs_list)
+                ):
                     reason = getattr(cond, "reason", None) or "unknown"
                     signals.append(
                         Signal(
@@ -251,19 +282,8 @@ class KubeApiCollector(BaseCollector):
                                 message=f"Container {cs.name} is in CrashLoopBackOff",
                             )
                         )
-                    elif reason in ("ImagePullBackOff", "ErrImagePull"):
-                        signals.append(
-                            Signal(
-                                ts=pod_ts,
-                                source=SignalSource.KUBE_API,
-                                kind=SignalKind.IMAGE_PULL_ERROR,
-                                severity=Severity.HIGH,
-                                target=ct,
-                                message=f"Container {cs.name}: {reason}",
-                            )
-                        )
-
             # Init container status checks — emit CRASH_LOOP with "init" context
+            before_init = len(signals)
             init_cs_list = (
                 getattr(pod.status, "init_container_statuses", None)
                 if pod.status else None
@@ -296,8 +316,54 @@ class KubeApiCollector(BaseCollector):
                             " [init:fail]"
                         ),
                     ))
+                elif other := _waiting_signal(ics, ics_target, pod_ts, stuck, "Init container"):
+                    # A later init container waits on the earlier ones; that is not its fault.
+                    if ics_waiting_reason != "PodInitializing":
+                        signals.append(other)
+
+            # Containers that are waiting to start. PodInitializing is left to the init
+            # container signal when there is one.
+            explained_by_init = len(signals) > before_init
+            for cs in cs_list:
+                waiting = getattr(getattr(cs, "state", None), "waiting", None)
+                if explained_by_init and waiting and waiting.reason == "PodInitializing":
+                    continue
+                target = Target(kind="Pod", namespace=namespace, name=pod_name, container=cs.name)
+                if signal := _waiting_signal(cs, target, pod_ts, stuck, "Container"):
+                    signals.append(signal)
+
+            if phase == "Failed":
+                signals.extend(_failed_signals(pod, [*init_cs_list, *cs_list], target_name=pod_name,
+                                               namespace=namespace, ts=pod_ts))
 
         return signals
+
+
+def _failed_signals(pod, statuses: list, target_name: str, namespace: str, ts: datetime) -> list[Signal]:
+    """A pod that has stopped for good: the containers that exited with an error, else the pod."""
+    signals = []
+    for status in statuses:
+        ended = getattr(getattr(status, "state", None), "terminated", None)
+        code = getattr(ended, "exit_code", 0) if ended else 0
+        if code:
+            signals.append(Signal(
+                ts=ts, source=SignalSource.KUBE_API, kind=SignalKind.CONTAINER_UNAVAILABLE,
+                severity=Severity.HIGH,
+                target=Target(kind="Pod", namespace=namespace, name=target_name, container=status.name),
+                message=(
+                    f"Container {status.name} failed: {getattr(ended, 'reason', None) or 'Error'} "
+                    f"(exit code {code})"
+                ),
+            ))
+    if signals:
+        return signals
+    reason = getattr(pod.status, "reason", None) or "unknown reason"
+    return [Signal(
+        ts=ts, source=SignalSource.KUBE_API, kind=SignalKind.CONTAINER_UNAVAILABLE,
+        severity=Severity.HIGH,
+        target=Target(kind="Pod", namespace=namespace, name=target_name),
+        message=f"Pod {target_name} failed: {reason}",
+    )]
 
 
 def _parse_cpu_req(value: str) -> float:

@@ -41,6 +41,7 @@ class SignalKind(str, Enum):
     IMAGE_PULL_ERROR = "image_pull_error"
     PROBE_FAILURE = "probe_failure"
     PENDING_POD = "pending_pod"
+    CONTAINER_UNAVAILABLE = "container_unavailable"
     EVENT = "event"
     CPU_USAGE = "cpu_usage"
     CPU_THROTTLED = "cpu_throttled"

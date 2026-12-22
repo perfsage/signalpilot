@@ -10,6 +10,7 @@ then the scorer deduplicates and ranks them.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Optional
 
@@ -25,6 +26,11 @@ from signalpilot.models import (
     Signal,
     SignalKind,
     Target,
+)
+
+# <deployment>-<pod-template-hash>-<suffix>, in the alphabet Kubernetes generates names from.
+DEPLOYMENT_POD_NAME = re.compile(
+    r"(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}"
 )
 
 # Fewer uncompared error lines than this are treated as noise.
@@ -71,8 +77,14 @@ def _finding_id() -> str:
 
 
 def _workload(ctx: RcaContext, pod_name: str) -> str:
-    """The deployment under analysis, else the name a pod was generated from."""
-    return ctx.deployment or pod_name.rsplit("-", 2)[0]
+    """The deployment under analysis, else the one a ReplicaSet pod name points to.
+
+    Pods of other workloads get the placeholder, so no command names the wrong object.
+    """
+    if ctx.deployment:
+        return ctx.deployment
+    match = DEPLOYMENT_POD_NAME.fullmatch(pod_name)
+    return match.group(1) if match else "DEPLOYMENT"
 
 
 def _about(signals: list[Signal], pod_name: str) -> list[Signal]:
@@ -80,6 +92,14 @@ def _about(signals: list[Signal], pod_name: str) -> list[Signal]:
 
 
 # ─────────────────────────── Individual Rules ────────────────────────────── #
+
+def _pod_list(signals: list[Signal]) -> str:
+    """A sentence naming the pods, when a finding stands for more than one."""
+    pods = list(dict.fromkeys(s.target.name for s in signals))
+    if len(pods) < 2:
+        return ""
+    return f" {len(pods)} pods: {', '.join(pods[:5])}{', ...' if len(pods) > 5 else ''}."
+
 
 def rule_oom_killed(ctx: RcaContext) -> list[Finding]:
     """OOMKilled signal → undersized memory limit."""
@@ -300,10 +320,10 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
     # Corroborate with events
     event_sigs = [s for s in ctx.signals_by_kind(SignalKind.EVENT)
                   if any(kw in s.message for kw in ("ImagePull", "ErrImage", "pull", "image"))]
-    evidence.extend(event_sigs[:2])
+    evidence.extend(_about(event_sigs, sig.target.name)[:2])
     # Corroborate with PENDING or PROBE signals
     other_sigs = ctx.signals_by_kind(SignalKind.PENDING_POD) + ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
-    evidence.extend(other_sigs[:1])
+    evidence.extend(_about(other_sigs, sig.target.name)[:1])
 
     bad_image = None
     if ctx.deploy_change and ctx.deploy_change.image_diffs:
@@ -331,15 +351,13 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
             "Kubernetes cannot pull the container image"
             + (f" '{bad_image}'" if bad_image else "")
             + ". Possible causes: wrong tag, registry auth failure, network issue, or image doesn't exist."
+            + _pod_list(img_sigs)
         ),
         fixes=[
             Fix(
                 description="Verify the image tag exists in the registry",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={workload}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="Confirm exact error (auth vs tag not found)",
             ),
             *rollback,
@@ -350,7 +368,7 @@ def rule_image_pull_error(ctx: RcaContext) -> list[Finding]:
 
 def rule_probe_failure(ctx: RcaContext) -> list[Finding]:
     """Readiness/liveness probe failures → probe misconfiguration."""
-    probe_sigs = ctx.signals_by_kind(SignalKind.PROBE_FAILURE)
+    probe_sigs = [s for s in ctx.signals_by_kind(SignalKind.PROBE_FAILURE) if s.target.kind == "Pod"]
     if not probe_sigs:
         return []
 
@@ -586,6 +604,81 @@ def rule_uncompared_errors(ctx: RcaContext) -> list[Finding]:
     )]
 
 
+def rule_container_unavailable(ctx: RcaContext) -> list[Finding]:
+    """A container that cannot start, or has failed for good, for any reason not covered above.
+
+    Pods in the same state for the same reason share one finding.
+    """
+    explained = {s.target.name for s in _config_events(ctx)}
+    causes: dict[tuple[str, ...], list[Signal]] = {}
+    for sig in ctx.signals_by_kind(SignalKind.CONTAINER_UNAVAILABLE):
+        if sig.target.name not in explained:
+            # The text up to the reason; what follows it can differ from pod to pod.
+            cause = tuple(sig.message.replace(sig.target.name, "").split(": ")[:2])
+            causes.setdefault(cause, []).append(sig)
+
+    findings = []
+    for signals in causes.values():
+        pod = signals[0].target.name
+        # The state alone ("ContainerCreating") does not say why; the latest event usually does.
+        # Warning events only: Normal ones (Pulled, Started) explain nothing.
+        events = [
+            s for s in _about(ctx.signals_by_kind(SignalKind.EVENT), pod) if s.severity != Severity.INFO
+        ]
+        latest = sorted(events, key=lambda s: s.ts)[-1:]
+        why = f" Latest event: {latest[0].message[:200]}" if latest else ""
+        findings.append(Finding(
+            id=_finding_id(),
+            title="Container cannot start or has failed",
+            severity=Severity.HIGH,
+            confidence=0.9,
+            blast_radius=0.0,
+            target=signals[0].target,
+            evidence=[*signals[:3], *latest],
+            explanation=f"{signals[0].message}.{_pod_list(signals)}{why}",
+            fixes=[
+                Fix(
+                    description="Read the container state and events",
+                    kind="info",
+                    kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {pod}",
+                    expected_improvement="Identify why the container is not running",
+                ),
+            ],
+            rule_id="container_unavailable",
+        ))
+    return findings
+
+
+def rule_service_endpoints(ctx: RcaContext) -> list[Finding]:
+    """Endpoints that are not ready when no pod-level problem explains it."""
+    pod_problems = (
+        SignalKind.PROBE_FAILURE, SignalKind.CRASH_LOOP, SignalKind.IMAGE_PULL_ERROR,
+        SignalKind.OOM_KILLED, SignalKind.PENDING_POD, SignalKind.CONTAINER_UNAVAILABLE,
+    )
+    if any(s.target.kind == "Pod" for kind in pod_problems for s in ctx.signals_by_kind(kind)):
+        return []
+
+    return [Finding(
+        id=_finding_id(),
+        title="Service endpoints not ready",
+        severity=Severity.HIGH,
+        confidence=0.8,
+        blast_radius=0.0,
+        target=sig.target,
+        evidence=[sig],
+        explanation=f"{sig.message}. No container problem was found that explains it.",
+        fixes=[
+            Fix(
+                description="List the Service endpoints",
+                kind="info",
+                kubectl_snippet=f"kubectl get endpoints -n {ctx.namespace} {sig.target.name}",
+                expected_improvement="Identify which pods are not ready",
+            ),
+        ],
+        rule_id="service_endpoints",
+    ) for sig in ctx.signals_by_kind(SignalKind.PROBE_FAILURE) if sig.target.kind == "Service"]
+
+
 def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
     """A worse p95, a p95 above the configured threshold, or new slow-request log patterns."""
     threshold_s = get_settings().latency_p95_threshold_s
@@ -672,26 +765,30 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
     )]
 
 
-def rule_configmap_error(ctx: RcaContext) -> list[Finding]:
-    """CreateContainerConfigError → missing or invalid ConfigMap/Secret mount."""
-    config_event_sigs = [
+def _config_events(ctx: RcaContext) -> list[Signal]:
+    return [
         s for s in ctx.signals_by_kind(SignalKind.EVENT)
         if any(kw in s.message for kw in (
             "CreateContainerConfigError", "ConfigError",
-            "configmap", "secret", "MountVolume", "couldn't find key",
+            "configmap", "secret", "couldn't find key",
         ))
     ]
+
+
+def rule_configmap_error(ctx: RcaContext) -> list[Finding]:
+    """CreateContainerConfigError → missing or invalid ConfigMap/Secret mount."""
+    config_event_sigs = _config_events(ctx)
     crash_sigs = ctx.signals_by_kind(SignalKind.CRASH_LOOP)
 
     if not config_event_sigs:
         return []
 
     sig = config_event_sigs[0]
-    evidence: list = list(config_event_sigs[:3])
-    evidence.extend(crash_sigs[:1])
+    evidence: list = _about(config_event_sigs, sig.target.name)[:3]
+    evidence.extend(_about(crash_sigs, sig.target.name)[:1])
     # Corroborate with PENDING_POD signals
     pending_corr = ctx.signals_by_kind(SignalKind.PENDING_POD)
-    evidence.extend(pending_corr[:1])
+    evidence.extend(_about(pending_corr, sig.target.name)[:1])
 
     return [Finding(
         id=_finding_id(),
@@ -711,10 +808,7 @@ def rule_configmap_error(ctx: RcaContext) -> list[Finding]:
             Fix(
                 description="Check which ConfigMap/Secret is missing",
                 kind="info",
-                kubectl_snippet=(
-                    f"kubectl describe pod -n {ctx.namespace} "
-                    f"-l app={ctx.deployment or 'DEPLOYMENT'}"
-                ),
+                kubectl_snippet=f"kubectl describe pod -n {ctx.namespace} {sig.target.name}",
                 expected_improvement="Identify the exact missing resource",
             ),
             Fix(
@@ -757,7 +851,7 @@ def rule_init_container_fail(ctx: RcaContext) -> list[Finding]:
     evidence: list = list(all_init_sigs[:3])
 
     # Corroborate with PENDING_POD signals
-    pending_sigs_corr = ctx.signals_by_kind(SignalKind.PENDING_POD)
+    pending_sigs_corr = _about(ctx.signals_by_kind(SignalKind.PENDING_POD), sig.target.name)
     evidence.extend(pending_sigs_corr[:1])
 
     error_clusters = [c for c in ctx.log_clusters if c.is_new]
@@ -884,6 +978,8 @@ ALL_RULES = [
     rule_pending_unschedulable,
     rule_code_regression,
     rule_uncompared_errors,
+    rule_container_unavailable,
+    rule_service_endpoints,
     rule_network_latency,
     rule_configmap_error,
     rule_init_container_fail,

@@ -19,6 +19,10 @@ All notable changes to PerfSage SignalPilot are documented here.
 - HTTP error rate is aggregated per pod, so the 5xx / total division returns data.
 - Findings name the affected pod. Every `Pending` pod used to count as unschedulable and every not-ready pod as a probe failure, so those findings could point at a pod that was crash looping or pulling its image. CPU throttling now reports the most throttled pod, a latency finding names the slow workload, and a plain back-off event is no longer reported as an init container failure.
 - Suggested `kubectl` commands include the namespace and the real workload, pod and container names.
+  A deployment name is taken from a pod name only when it has the ReplicaSet form; other pods get a placeholder.
+- Containers that cannot start are reported with the reason (`CreateContainerConfigError`, `RunContainerError`, `InvalidImageName`, a failing or unpullable init container, or still creating after 5 minutes), and pods that failed for good with their exit code.
+- Not-ready Service endpoints are reported as such, not as a failing pod probe, and only when no container problem explains them.
+- A failed volume mount that names no ConfigMap or Secret is no longer reported as a missing one. Image-pull findings name every affected pod, and evidence comes from the pod in the finding.
 - Window analysis reports errors that have no baseline to compare against (usual after a rollout, when the old pods are gone) instead of "No significant issues". They are not called new or a regression.
 - A rollback or re-deploy of an earlier template is now seen as a rollout: it is dated by the pods, not by the reused ReplicaSet.
 - metrics-server CPU readings in microcores (`465u`) no longer fail the whole source.

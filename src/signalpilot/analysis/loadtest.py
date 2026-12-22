@@ -1,0 +1,501 @@
+"""Load-test mode: sample the cluster while a run is active, then analyse the run window.
+
+A producer (a load-test listener, a CI job) announces a run with its Run Context and ends it
+later. In between, current-state sources (pods, events, metrics-server, kubelet stats,
+endpoints) and container logs are sampled every few seconds, so evidence from pods that are
+replaced, evicted or restarted during the run is still there when the window is analysed.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+import threading
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Literal, Optional, Protocol
+
+from signalpilot.analysis.window import FUTURE_TOLERANCE, MAX_WINDOW, TimeWindow
+from signalpilot.models import Analysis, Signal, SignalKind, SignalSource
+
+logger = logging.getLogger(__name__)
+
+RUN_CONTEXT_SCHEMA_RE = re.compile(r"^perfsage\.run-context/1\.(0|[1-9][0-9]*)$")
+_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_RFC3339_RE = re.compile(
+    r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:"
+    r"([0-5][0-9]|60)(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+)
+MAX_RUN_ID_LENGTH = 200
+# Signals of these kinds are levels; the run's peak is what matters.
+PEAK_KINDS = frozenset({
+    SignalKind.CPU_USAGE,
+    SignalKind.MEM_USAGE,
+    SignalKind.MEM_WORKING_SET,
+    SignalKind.DISK_PRESSURE,
+})
+MAX_SAMPLED_SIGNALS = 50_000
+
+RunState = Literal["running", "analysing", "done", "failed"]
+
+
+class LoadTestError(Exception):
+    """A load-test request cannot be served; ``status_code`` is the HTTP status to answer with."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class SampleBatch:
+    """One reading of the cluster."""
+
+    signals: list[Signal]
+    # "pod/container" -> redacted log lines with their RFC 3339 timestamp prefix
+    logs: dict[str, list[str]]
+    failures: list[str]
+
+
+@dataclass(frozen=True)
+class SampledEvidence:
+    """Everything sampled during a run, ready to be merged into the window analysis."""
+
+    signals: list[Signal]
+    logs: dict[str, list[str]]
+    samples: int
+    interval_s: float
+    failures: list[str]
+
+
+def _state_key(signal: Signal) -> tuple[str, str, str, str, str]:
+    return (
+        signal.source.value, signal.kind.value, signal.target.kind, signal.target.name,
+        signal.target.container or "",
+    )
+
+
+def event_key(signal: Signal) -> tuple[str, str, str, str]:
+    """An event is the same event across readings while its first occurrence and text agree."""
+    message = signal.message.split(" (first seen ", 1)[0]
+    return (signal.target.kind, signal.target.name, signal.labels.get("first_seen", ""), message)
+
+
+class SampleAccumulator:
+    """Thread-safe store of samples, bounded in signals and log bytes."""
+
+    def __init__(self, interval_s: float, max_log_bytes: int) -> None:
+        self._lock = threading.Lock()
+        self._interval_s = interval_s
+        self._max_log_bytes = max_log_bytes
+        self._log_bytes = 0
+        self._samples = 0
+        self._peaks: dict[tuple[str, str, str, str, str], Signal] = {}
+        self._latest: dict[tuple[str, str, str, str, str], Signal] = {}
+        self._events: dict[tuple[str, str, str, str], Signal] = {}
+        self._logs: dict[str, dict[str, None]] = {}
+        self._failures: list[str] = []
+        self._dropped_logs = False
+        self._dropped_signals = False
+
+    def add(self, batch: SampleBatch) -> None:
+        with self._lock:
+            self._samples += 1
+            for signal in batch.signals:
+                self._add_signal(signal)
+            for key, lines in batch.logs.items():
+                seen = self._logs.setdefault(key, {})
+                for line in lines:
+                    if line in seen:
+                        continue
+                    size = len(line.encode("utf-8", errors="replace")) + 1
+                    if self._log_bytes + size > self._max_log_bytes:
+                        self._dropped_logs = True
+                        break
+                    seen[line] = None
+                    self._log_bytes += size
+            for failure in batch.failures:
+                if failure not in self._failures and len(self._failures) < 20:
+                    self._failures.append(failure)
+
+    def add_failure(self, failure: str) -> None:
+        with self._lock:
+            if failure not in self._failures and len(self._failures) < 20:
+                self._failures.append(failure)
+
+    def _add_signal(self, signal: Signal) -> None:
+        stored = len(self._peaks) + len(self._latest) + len(self._events)
+        if signal.source == SignalSource.EVENTS:
+            key = event_key(signal)
+            if key not in self._events and stored >= MAX_SAMPLED_SIGNALS:
+                self._dropped_signals = True
+                return
+            known = self._events.get(key)
+            if known is None or signal.labels.get("last_seen", "") >= known.labels.get("last_seen", ""):
+                self._events[key] = signal
+            return
+        key = _state_key(signal)
+        table = self._peaks if signal.kind in PEAK_KINDS and signal.value is not None else self._latest
+        if key not in table and stored >= MAX_SAMPLED_SIGNALS:
+            self._dropped_signals = True
+            return
+        known = table.get(key)
+        if table is self._peaks:
+            if known is None or (signal.value or 0.0) > (known.value or 0.0):
+                table[key] = signal
+        elif known is None or signal.ts >= known.ts:
+            table[key] = signal
+
+    def evidence(self) -> SampledEvidence:
+        with self._lock:
+            failures = list(self._failures)
+            if self._dropped_logs:
+                failures.append(f"sampled logs reached the {self._max_log_bytes}-byte limit")
+            if self._dropped_signals:
+                failures.append(f"sampled signals reached the {MAX_SAMPLED_SIGNALS}-signal limit")
+            return SampledEvidence(
+                signals=[*self._latest.values(), *self._peaks.values(), *self._events.values()],
+                logs={key: list(lines) for key, lines in self._logs.items()},
+                samples=self._samples,
+                interval_s=self._interval_s,
+                failures=failures,
+            )
+
+
+class Sampler(Protocol):
+    def sample(self, since_seconds: int) -> SampleBatch: ...
+
+
+SamplerFactory = Callable[[str, Optional[str]], Sampler]
+Analyse = Callable[..., Analysis]
+
+
+class ClusterSampler:
+    """Reads the current-state sources and recent container logs of one namespace."""
+
+    def __init__(self, namespace: str, deployment: Optional[str], settings: Any) -> None:
+        from signalpilot.collectors.logs import LogsCollector
+        from signalpilot.collectors.registry import CollectorRegistry
+
+        self._namespace = namespace
+        self._deployment = deployment
+        self._settings = settings
+        self._registry = CollectorRegistry(settings)
+        self._registry.register_defaults(include_logs=False)
+        self._logs = LogsCollector(settings, tail_lines=settings.log_tail_lines)
+
+    def sample(self, since_seconds: int) -> SampleBatch:
+        from signalpilot.kubernetes.pod_selector import resolve_pod_selector
+
+        # Re-resolved every time: the pods of a deployment change during a run.
+        selector = resolve_pod_selector(self._namespace, self._deployment, settings=self._settings)
+        result = self._registry.collect_all(
+            self._namespace,
+            self._deployment,
+            require_core=False,
+            pod_selector=selector,
+            exclude=frozenset({"prometheus"}),
+        )
+        failures = list(result.errors)
+        try:
+            logs, log_failures = self._logs.read_recent(
+                self._namespace, self._deployment, selector, since_seconds
+            )
+            failures.extend(log_failures)
+        except Exception as exc:
+            logs = {}
+            failures.append(f"logs: {exc}")
+        return SampleBatch(signals=list(result.signals), logs=logs, failures=failures)
+
+
+@dataclass(frozen=True)
+class RunRequest:
+    """The parts of a Run Context that load-test mode uses."""
+
+    run_id: str
+    namespace: str
+    deployment: Optional[str]
+    start: Optional[datetime]
+    end: Optional[datetime]
+
+
+def _field_error(path: str, value: object, reason: str) -> LoadTestError:
+    shown = repr(value)
+    if len(shown) > 120:
+        shown = shown[:120] + "…"
+    return LoadTestError(422, f"Run Context field {path}={shown}: {reason}")
+
+
+def _parse_rfc3339(path: str, value: object) -> datetime:
+    if not isinstance(value, str) or not _RFC3339_RE.match(value):
+        raise _field_error(path, value, "must be an RFC 3339 timestamp with a UTC offset")
+    try:
+        parsed = datetime.fromisoformat(value.replace("z", "Z"))
+    except ValueError as exc:
+        raise _field_error(path, value, f"is not a valid date: {exc}") from exc
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_run_context(payload: object) -> RunRequest:
+    """Validate a Run Context v1 document for load-test mode."""
+    if not isinstance(payload, dict):
+        raise LoadTestError(422, f"Run Context must be a JSON object, got {type(payload).__name__}")
+    schema = payload.get("schema")
+    if not isinstance(schema, str) or not RUN_CONTEXT_SCHEMA_RE.match(schema):
+        raise _field_error("schema", schema, "must be perfsage.run-context/1.x")
+    run_id = payload.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise _field_error("run_id", run_id, "is required and must be a non-empty string")
+    if len(run_id) > MAX_RUN_ID_LENGTH or any(ord(c) < 32 or ord(c) == 127 for c in run_id):
+        raise _field_error(
+            "run_id", run_id, f"must be at most {MAX_RUN_ID_LENGTH} printable characters"
+        )
+    project = payload.get("project")
+    if not isinstance(project, str) or not project:
+        raise _field_error("project", project, "is required and must be a non-empty string")
+    sut = payload.get("sut")
+    k8s = sut.get("k8s") if isinstance(sut, dict) else None
+    namespace = k8s.get("namespace") if isinstance(k8s, dict) else None
+    if not isinstance(namespace, str) or not _NAME_RE.match(namespace):
+        raise _field_error(
+            "sut.k8s.namespace", namespace, "is required and must be a Kubernetes namespace name"
+        )
+    workloads = k8s.get("workloads", []) if isinstance(k8s, dict) else []
+    if not isinstance(workloads, list) or not all(
+        isinstance(w, str) and _NAME_RE.match(w) for w in workloads
+    ):
+        raise _field_error("sut.k8s.workloads", workloads, "must be a list of workload names")
+    window = payload.get("window")
+    start = end = None
+    if window is not None:
+        if not isinstance(window, dict) or "start" not in window:
+            raise _field_error("window", window, "must be an object with a start")
+        start = _parse_rfc3339("window.start", window["start"])
+        if window.get("end") is not None:
+            end = _parse_rfc3339("window.end", window["end"])
+            if end < start:
+                raise _field_error("window.end", window["end"], "is before window.start")
+    return RunRequest(
+        run_id=run_id,
+        namespace=namespace,
+        # One workload scopes the analysis; several mean the whole namespace.
+        deployment=workloads[0] if len(workloads) == 1 else None,
+        start=start,
+        end=end,
+    )
+
+
+@dataclass
+class LoadTestRun:
+    """One announced load-test run."""
+
+    run_id: str
+    namespace: str
+    deployment: Optional[str]
+    start: datetime
+    context_end: Optional[datetime]
+    accumulator: SampleAccumulator
+    state: RunState = "running"
+    analysis_id: Optional[str] = None
+    error: Optional[str] = None
+    end: Optional[datetime] = None
+    stop: threading.Event = field(default_factory=threading.Event)
+    sampler_thread: Optional[threading.Thread] = None
+
+    def status(self) -> dict[str, Optional[str]]:
+        return {
+            "run_id": self.run_id,
+            "state": self.state,
+            "analysis_id": self.analysis_id,
+            "error": self.error,
+        }
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class LoadTestManager:
+    """Keeps the announced runs, samples active ones and analyses ended ones."""
+
+    def __init__(
+        self,
+        *,
+        sampler_factory: SamplerFactory,
+        analyse: Analyse,
+        interval_s: float,
+        max_log_bytes: int = 10 * 1024 * 1024,
+        max_active: int = 4,
+        max_kept: int = 100,
+        now: Callable[[], datetime] = _utcnow,
+    ) -> None:
+        if interval_s <= 0:
+            raise ValueError(f"loadtest sample interval must be positive, got {interval_s}")
+        self._sampler_factory = sampler_factory
+        self._analyse = analyse
+        self._interval_s = interval_s
+        self._max_log_bytes = max_log_bytes
+        self._max_active = max_active
+        self._max_kept = max_kept
+        self._now = now
+        self._lock = threading.Lock()
+        self._runs: OrderedDict[str, LoadTestRun] = OrderedDict()
+
+    def start(self, context: object) -> tuple[LoadTestRun, bool]:
+        """Register the run in *context* and start sampling. Returns (run, created)."""
+        request = parse_run_context(context)
+        now = self._now()
+        start = request.start or now
+        if start > now + FUTURE_TOLERANCE:
+            raise LoadTestError(
+                422, f"Run Context window.start {start.isoformat()} is in the future (now is {now.isoformat()})"
+            )
+        if now - start > MAX_WINDOW:
+            raise LoadTestError(
+                422,
+                f"Run Context window.start {start.isoformat()} is more than {MAX_WINDOW} ago; "
+                "analyse it with signalpilot analyze --window instead",
+            )
+        with self._lock:
+            existing = self._runs.get(request.run_id)
+            if existing is not None:
+                if existing.namespace != request.namespace:
+                    raise LoadTestError(
+                        409,
+                        f"run_id {request.run_id!r} is already registered for namespace "
+                        f"{existing.namespace!r}, not {request.namespace!r}",
+                    )
+                return existing, False
+            active = sum(1 for r in self._runs.values() if r.state == "running")
+            if active >= self._max_active:
+                raise LoadTestError(
+                    429, f"{active} load-test runs are already being sampled (limit {self._max_active})"
+                )
+            run = LoadTestRun(
+                run_id=request.run_id,
+                namespace=request.namespace,
+                deployment=request.deployment,
+                start=start,
+                context_end=request.end,
+                accumulator=SampleAccumulator(self._interval_s, self._max_log_bytes),
+            )
+            self._runs[run.run_id] = run
+            self._evict_locked()
+        thread = threading.Thread(
+            target=self._sample_loop, args=(run,), name=f"loadtest-sampler-{run.run_id[:40]}",
+            daemon=True,
+        )
+        run.sampler_thread = thread
+        thread.start()
+        return run, True
+
+    def get(self, run_id: str) -> LoadTestRun:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is None:
+            raise LoadTestError(404, f"No load-test run with run_id {run_id!r}")
+        return run
+
+    def end(self, run_id: str, body: object) -> LoadTestRun:
+        """End the run, stop sampling and analyse its window in the background."""
+        run = self.get(run_id)
+        with self._lock:
+            if run.state != "running":
+                return run
+            end = self._end_time(run, body)
+            run.end = end
+            run.state = "analysing"
+            run.analysis_id = uuid.uuid4().hex[:12]
+        run.stop.set()
+        threading.Thread(
+            target=self._analyse_run, args=(run,), name=f"loadtest-analysis-{run.run_id[:40]}",
+            daemon=True,
+        ).start()
+        return run
+
+    def shutdown(self) -> None:
+        """Stop every sampler (the server is going away)."""
+        with self._lock:
+            runs = list(self._runs.values())
+        for run in runs:
+            run.stop.set()
+
+    def _end_time(self, run: LoadTestRun, body: object) -> datetime:
+        now = self._now()
+        if body is None:
+            end = run.context_end or now
+        elif isinstance(body, dict) and set(body) <= {"end"}:
+            raw = body.get("end")
+            end = run.context_end or now if raw is None else _parse_rfc3339("end", raw)
+        else:
+            raise LoadTestError(422, 'End body must be empty or {"end": "<RFC 3339 timestamp>"}')
+        if end <= run.start:
+            raise LoadTestError(
+                422, f"end {end.isoformat()} is not after the run start {run.start.isoformat()}"
+            )
+        if end > now + FUTURE_TOLERANCE:
+            raise LoadTestError(422, f"end {end.isoformat()} is in the future (now is {now.isoformat()})")
+        if end - run.start > MAX_WINDOW:
+            raise LoadTestError(
+                422, f"the run lasted {end - run.start}; the longest window that can be analysed is {MAX_WINDOW}"
+            )
+        return end
+
+    def _evict_locked(self) -> None:
+        finished = [rid for rid, r in self._runs.items() if r.state in ("done", "failed")]
+        while len(self._runs) > self._max_kept and finished:
+            self._runs.pop(finished.pop(0))
+
+    def _sample_loop(self, run: LoadTestRun) -> None:
+        try:
+            sampler = self._sampler_factory(run.namespace, run.deployment)
+        except Exception as exc:
+            run.accumulator.add_failure(f"sampling could not start: {exc}")
+            logger.warning("Load-test run %s: sampling could not start: %s", run.run_id, exc)
+            return
+        since_seconds = math.ceil(self._interval_s * 2) + 5
+        deadline = run.start + MAX_WINDOW
+        while True:
+            try:
+                run.accumulator.add(sampler.sample(since_seconds))
+            except Exception as exc:
+                run.accumulator.add_failure(f"sample failed: {exc}")
+                logger.warning("Load-test run %s: sample failed: %s", run.run_id, exc)
+            if self._now() >= deadline:
+                run.accumulator.add_failure(f"sampling stopped after {MAX_WINDOW}")
+                return
+            if run.stop.wait(self._interval_s):
+                return
+
+    def _analyse_run(self, run: LoadTestRun) -> None:
+        from signalpilot.analysis.options import AnalysisOptions
+
+        try:
+            if run.sampler_thread is not None:
+                run.sampler_thread.join(timeout=max(60.0, self._interval_s * 3))
+            assert run.end is not None
+            options = AnalysisOptions(
+                namespace=run.namespace,
+                deployment=run.deployment,
+                window=TimeWindow(run.start, run.end),
+                run_id=run.run_id,
+                analysis_id=run.analysis_id,
+                samples=run.accumulator.evidence(),
+            )
+            self._analyse(options)
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            logger.warning("Load-test run %s: analysis failed: %s", run.run_id, message)
+            with self._lock:
+                run.state = "failed"
+                run.error = message[:1000]
+                self._evict_locked()
+            return
+        with self._lock:
+            run.state = "done"
+            self._evict_locked()
+

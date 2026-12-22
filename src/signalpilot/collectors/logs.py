@@ -215,6 +215,8 @@ class WindowLogs:
     degraded: bool = False
     # Window lines from containers whose logs do not reach back to the baseline start
     incomplete_window_text: str = ""
+    # "pod/container" of every container whose logs were read
+    containers: tuple[str, ...] = ()
 
 
 class LogsCollector(BaseCollector):
@@ -436,6 +438,7 @@ class LogsCollector(BaseCollector):
         truncated = False
         unexpected_failure = False
         attempted = unreadable = 0
+        read: list[str] = []
         for pod in pod_list.items:
             pod_name = pod.metadata.name
             containers = pod.spec.containers if (pod.spec and pod.spec.containers) else []
@@ -457,6 +460,7 @@ class LogsCollector(BaseCollector):
                     unreadable += 1
                     unexpected_failure = unexpected_failure or _is_unexpected(exc)
                     continue
+                read.append(f"{pod_name}/{container.name}")
                 reads = [raw.splitlines()]
                 previous_missing = False
                 if _restart_count(pod, container.name) > 0:
@@ -505,7 +509,53 @@ class LogsCollector(BaseCollector):
             truncated=truncated,
             failures=failures,
             degraded=unexpected_failure or (attempted > 0 and unreadable == attempted),
+            containers=tuple(read),
         )
+
+    def read_recent(
+        self,
+        namespace: str,
+        deployment: Optional[str],
+        pod_selector: Optional[PodSelector],
+        since_seconds: int,
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """Redacted, timestamped log lines of the last *since_seconds*, per "pod/container".
+
+        Restarted containers' previous logs are included. Containers with no logs to give
+        are skipped; other read failures are returned as one line each.
+        """
+        api = self._get_api()
+        pod_list = self._list_pods(namespace, deployment, pod_selector)
+        logs: dict[str, list[str]] = {}
+        failures: list[str] = []
+        for pod in pod_list.items:
+            pod_name = pod.metadata.name
+            containers = pod.spec.containers if (pod.spec and pod.spec.containers) else []
+            for container in containers:
+                key = f"{pod_name}/{container.name}"
+                attempts = [False, True] if _restart_count(pod, container.name) > 0 else [False]
+                for previous in attempts:
+                    try:
+                        raw = _read_pod_log_safe(
+                            api,
+                            self._insecure_api,
+                            pod_name,
+                            namespace,
+                            container.name,
+                            self._tail_lines,
+                            previous=previous,
+                            since_seconds=since_seconds,
+                            timestamps=True,
+                        )
+                    except Exception as exc:
+                        if _is_unexpected(exc):
+                            label = " (previous)" if previous else ""
+                            failures.append(f"{key}{label}: {_describe(exc)}")
+                        continue
+                    lines = [redact_secrets(line) for line in raw.splitlines() if line.strip()]
+                    if lines:
+                        logs.setdefault(key, []).extend(lines)
+        return logs, failures
 
     def signals_from_raw(self, raw: dict[str, str], namespace: str) -> list[Signal]:
         """Build log error-rate signals from already-fetched raw log text."""

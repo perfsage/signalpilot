@@ -13,7 +13,13 @@ GET  /analyze/result/{id}       → Serve completed HTML report
 GET  /analyze (legacy)          → Synchronous analysis (backwards compat)
 GET  /api/analyses              → JSON list of saved analysis IDs
 GET  /api/analyses/{id}         → Full Analysis JSON
+POST /api/loadtest/runs         → Announce a load-test run (Run Context v1); sampling starts
+POST /api/loadtest/runs/{id}/end → End the run; its window is analysed in the background
+GET  /api/loadtest/runs/{id}    → Run state and analysis id
 GET  /health                    → Health check
+
+Every request must name an allowed Host (``web_allowed_hosts``, loopback by default) and,
+when it carries an Origin header, come from this same origin.
 """
 from __future__ import annotations
 
@@ -21,17 +27,29 @@ import asyncio
 import html as html_lib
 import json
 import logging
+import os
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from signalpilot import __version__
+
+if TYPE_CHECKING:
+    from signalpilot.analysis.loadtest import LoadTestManager
+    from signalpilot.analysis.options import AnalysisOptions
+    from signalpilot.config import Settings
+    from signalpilot.models import Analysis
 
 logger = logging.getLogger(__name__)
 
@@ -88,13 +106,190 @@ def _load_report_html(analysis_id: str) -> Optional[str]:
 
 
 def _load_kube() -> None:
-    """Load kubeconfig (in-cluster first, then local)."""
-    from kubernetes import config as kube_config
+    """Load the cluster the collectors use (configured kubeconfig, in-cluster, then local)."""
+    from signalpilot.collectors.kube_api import _load_kube_config
+    from signalpilot.config import get_settings
 
+    _load_kube_config(get_settings())
+
+
+def _host_name(netloc: str) -> Optional[str]:
+    """Lower-cased host of a ``Host`` header value (port and IPv6 brackets removed)."""
+    if not netloc or any(c.isspace() or c in "/?#@\\" for c in netloc):
+        return None
     try:
-        kube_config.load_incluster_config()
+        split = urlsplit(f"//{netloc}")
+        split.port  # noqa: B018 - raises ValueError on a malformed port
+    except ValueError:
+        return None
+    return split.hostname or None
+
+
+class LocalOnlyMiddleware:
+    """Refuse requests for other host names and cross-origin requests.
+
+    The Host check stops DNS rebinding (a web page whose name resolves to 127.0.0.1); the
+    Origin check stops other sites from driving the API from a browser.
+    """
+
+    def __init__(self, app: ASGIApp, allowed_hosts: Iterable[str]) -> None:
+        self.app = app
+        self.allowed_hosts = frozenset(h.strip().strip("[]").lower() for h in allowed_hosts if h.strip())
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        host = headers.get("host", "")
+        if _host_name(host) not in self.allowed_hosts:
+            allowed = ", ".join(sorted(self.allowed_hosts))
+            await self._refuse(
+                scope, receive, send, 400,
+                f"Host {host!r} is not allowed (allowed: {allowed}); "
+                "add it with --allow-host or SIGNALPILOT_WEB_ALLOWED_HOSTS",
+            )
+            return
+        origin = headers.get("origin")
+        if origin is not None and not self._same_origin(origin, host):
+            await self._refuse(
+                scope, receive, send, 403, f"Cross-origin request refused: Origin {origin!r} is not {host!r}"
+            )
+            return
+        # Browsers send no Origin on cross-site GETs (<img>, links); Sec-Fetch-Site tells them apart.
+        site = headers.get("sec-fetch-site", "").lower()
+        if site in ("cross-site", "same-site") and not self._safe_navigation(scope, headers):
+            await self._refuse(
+                scope, receive, send, 403,
+                f"Request started by another site refused (Sec-Fetch-Site: {site}); "
+                "open the dashboard and start it from there",
+            )
+            return
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_frame_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), *_FRAME_POLICY]}
+            await send(message)
+
+        await self.app(scope, receive, send_with_frame_policy)
+
+    @staticmethod
+    def _safe_navigation(scope: Scope, headers: dict[str, str]) -> bool:
+        """A link from another site may open the dashboard or a report in a tab; nothing else."""
+        path = scope.get("path", "")
+        return (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and headers.get("sec-fetch-mode", "").lower() == "navigate"
+            and headers.get("sec-fetch-dest", "").lower() == "document"
+            and (path == "/" or (path.startswith("/analyze/result/") and path.count("/") == 3))
+        )
+
+    @staticmethod
+    def _same_origin(origin: str, host: str) -> bool:
+        try:
+            split = urlsplit(origin)
+        except ValueError:
+            return False
+        return split.scheme in ("http", "https") and split.netloc.lower() == host.lower()
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send, status: int, detail: str) -> None:
+        logger.warning("Refused %s %s: %s", scope.get("method", ""), scope.get("path", ""), detail)
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+
+
+# No other site may frame the dashboard (clickjacking of Analyze and Settings).
+_FRAME_POLICY = [
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+]
+
+_MAX_LOADTEST_BODY = 64 * 1024
+
+
+async def _loadtest_body(request: Request, *, required: bool) -> object:
+    """The JSON body of a load-test request, or None when it is empty and optional."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > _MAX_LOADTEST_BODY:
+        raise HTTPException(413, f"Request body is {declared} bytes; the limit is {_MAX_LOADTEST_BODY}")
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_LOADTEST_BODY:
+            raise HTTPException(413, f"Request body is over the {_MAX_LOADTEST_BODY}-byte limit")
+    if not body.strip():
+        if required:
+            raise HTTPException(422, "Request body must be a Run Context v1 JSON object")
+        return None
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, f"Content-Type must be application/json, got {content_type or 'none'!r}")
+    try:
+        return json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, f"Request body is not valid JSON: {exc}") from exc
+
+
+def sampled_kube_context(settings: "Settings") -> Optional[str]:
+    """The kubeconfig context the collectors use; None in-cluster or when unknown.
+
+    Same order as the collectors: a configured kubeconfig file, then in-cluster, then the
+    default kubeconfig.
+    """
+    from kubernetes import config as kube_config
+    from kubernetes.config import incluster_config
+
+    if not settings.kubeconfig and (
+        os.environ.get(incluster_config.SERVICE_HOST_ENV_NAME)
+        and os.environ.get(incluster_config.SERVICE_PORT_ENV_NAME)
+        and os.path.exists(incluster_config.SERVICE_TOKEN_FILENAME)
+        and os.path.exists(incluster_config.SERVICE_CERT_FILENAME)
+    ):
+        return None
+    if settings.kube_context:
+        return settings.kube_context
+    try:
+        _contexts, active = kube_config.list_kube_config_contexts(config_file=settings.kubeconfig)
     except Exception:
-        kube_config.load_kube_config()
+        return None
+    return active.get("name") if active else None
+
+
+def _default_loadtest_manager() -> "LoadTestManager":
+    from signalpilot.analysis.loadtest import ClusterSampler, LoadTestManager
+    from signalpilot.config import get_settings
+
+    settings = get_settings()
+
+    def sampler_factory(namespace: str, deployment: Optional[str]) -> ClusterSampler:
+        _load_kube()
+        return ClusterSampler(namespace, deployment, get_settings())
+
+    def analyse(options: "AnalysisOptions") -> "Analysis":
+        from signalpilot.analysis.pipeline import AnalysisPipeline
+
+        semaphore = _get_semaphore()
+        with semaphore:
+            _load_kube()
+            analysis = AnalysisPipeline().run(options, None, True)
+        _report_cache.pop(analysis.id, None)
+        return analysis
+
+    return LoadTestManager(
+        sampler_factory=sampler_factory,
+        analyse=analyse,
+        interval_s=settings.loadtest_sample_interval_s,
+        max_log_bytes=settings.max_total_log_bytes,
+        max_active=settings.loadtest_max_active_runs,
+        active_context=lambda: sampled_kube_context(settings),
+    )
 
 
 class SettingsUpdate(BaseModel):
@@ -909,9 +1104,34 @@ async function loadRecent() {
 # ── App factory ────────────────────────────────────────────────────────────────
 
 
-def create_app() -> FastAPI:
-    """Construct and return the FastAPI application."""
-    web_app = FastAPI(title="SignalPilot Dashboard", version=__version__)
+def create_app(
+    allowed_hosts: Optional[Iterable[str]] = None,
+    loadtest: Optional["LoadTestManager"] = None,
+) -> FastAPI:
+    """Construct and return the FastAPI application.
+
+    *allowed_hosts* defaults to ``web_allowed_hosts``; *loadtest* to a manager that samples
+    the cluster from kubeconfig.
+    """
+    from signalpilot.analysis.loadtest import LoadTestError
+
+    if allowed_hosts is None:
+        from signalpilot.config import get_settings
+
+        allowed_hosts = get_settings().web_allowed_hosts
+    manager = loadtest if loadtest is not None else _default_loadtest_manager()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        manager.shutdown()
+
+    web_app = FastAPI(title="SignalPilot Dashboard", version=__version__, lifespan=lifespan)
+    web_app.add_middleware(LocalOnlyMiddleware, allowed_hosts=list(allowed_hosts))
+
+    @web_app.exception_handler(LoadTestError)
+    async def loadtest_error(_: Request, exc: LoadTestError) -> JSONResponse:
+        return JSONResponse({"detail": exc.message}, status_code=exc.status_code)
 
     # ── Health ──────────────────────────────────────────────────────────────
 
@@ -1483,5 +1703,24 @@ def create_app() -> FastAPI:
         if analysis is None:
             raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found")
         return JSONResponse(content=analysis.model_dump(mode="json"))
+
+    # ── Load-test mode (perfsage-spec protocols, section 3) ─────────────────
+
+    @web_app.post("/api/loadtest/runs")
+    async def loadtest_start(request: Request) -> JSONResponse:
+        context = await _loadtest_body(request, required=True)
+        run, _created = await run_in_threadpool(manager.start, context)
+        # 201 also when the run was already announced: starting is idempotent (protocols §3).
+        return JSONResponse({"run_id": run.run_id}, status_code=201)
+
+    @web_app.post("/api/loadtest/runs/{run_id}/end")
+    async def loadtest_end(run_id: str, request: Request) -> JSONResponse:
+        body = await _loadtest_body(request, required=False)
+        run = manager.end(run_id, body)
+        return JSONResponse({"run_id": run.run_id, "analysis_id": run.analysis_id}, status_code=202)
+
+    @web_app.get("/api/loadtest/runs/{run_id}")
+    def loadtest_status(run_id: str) -> dict[str, Any]:
+        return manager.get(run_id).status()
 
     return web_app

@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     # Web server
     max_concurrent_analyses: int = 2
     collector_concurrency: int = 4
+    # Host names the dashboard answers to (DNS rebinding protection); add yours to serve remotely
+    web_allowed_hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1", "localhost", "::1"])
+
+    # Load-test mode: seconds between samples of a running load test, and concurrent runs
+    loadtest_sample_interval_s: float = Field(default=10.0, gt=0)
+    loadtest_max_active_runs: int = Field(default=4, ge=1)
 
     # Window analysis: current-state sources are used only for windows that ended this recently
     snapshot_tolerance_s: int = 300

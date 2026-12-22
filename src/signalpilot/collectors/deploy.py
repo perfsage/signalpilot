@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
@@ -260,3 +261,94 @@ def get_current_revision(namespace: str, deployment: str, settings=None) -> Opti
     """Return the latest ReplicaSet revision annotation for *deployment*, or None."""
     change = get_deploy_change(namespace, deployment, settings)
     return change.to_revision if change else None
+
+
+_REVISION = "deployment.kubernetes.io/revision"
+_REVISION_HISTORY = "deployment.kubernetes.io/revision-history"
+_CHANGE_CAUSE = "kubernetes.io/change-cause"
+
+
+@dataclass(frozen=True)
+class Rollout:
+    """One Deployment revision going live."""
+
+    deployment: str
+    revision: str
+    # When the revision went live. For a reused template that is not current this is when the
+    # template was first deployed (``reused`` is then True and the real time is unknown).
+    ts: datetime
+    images: dict[str, str]
+    previous_images: dict[str, str] = field(default_factory=dict)
+    replicas: int = 0
+    current: bool = False
+    reused: bool = False
+    change_cause: Optional[str] = None
+
+
+def _as_dict(value: Any) -> dict[str, str]:
+    if not value:
+        return {}
+    raw = value if isinstance(value, dict) else vars(value)
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _images(replica_set: Any) -> dict[str, str]:
+    template = getattr(replica_set.spec, "template", None)
+    pod_spec = getattr(template, "spec", None)
+    return {c.name: c.image for c in (getattr(pod_spec, "containers", None) or [])}
+
+
+def list_rollouts(
+    namespace: str,
+    since: datetime,
+    until: datetime,
+    settings=None,
+    apps_api: Optional[client.AppsV1Api] = None,
+) -> list[Rollout]:
+    """Deployment revisions in *namespace* that went live between *since* and *until*, oldest first."""
+    if apps_api is None:
+        _load_kube_config(settings)
+        apps_api = client.AppsV1Api()
+    by_deployment: dict[str, list[tuple[int, Any]]] = {}
+    for replica_set in apps_api.list_namespaced_replica_set(namespace=namespace).items:
+        owner = next(
+            (ref.name for ref in (getattr(replica_set.metadata, "owner_references", None) or [])
+             if getattr(ref, "kind", "") == "Deployment"),
+            None,
+        )
+        revision = _as_dict(getattr(replica_set.metadata, "annotations", None)).get(_REVISION)
+        if owner and revision and revision.isdigit():
+            by_deployment.setdefault(owner, []).append((int(revision), replica_set))
+    if not by_deployment:
+        return []
+    progressed = {
+        d.metadata.name: _rollout_completed_at(d)
+        for d in (apps_api.list_namespaced_deployment(namespace=namespace).items or [])
+    }
+
+    rollouts: list[Rollout] = []
+    for deployment, revisions in by_deployment.items():
+        revisions.sort(key=lambda item: item[0])
+        previous: dict[str, str] = {}
+        for index, (revision, replica_set) in enumerate(revisions):
+            annotations = _as_dict(replica_set.metadata.annotations)
+            current = index == len(revisions) - 1
+            reused = _REVISION_HISTORY in annotations
+            ts = _parse_ts(getattr(replica_set.metadata, "creation_timestamp", None))
+            if reused and current and progressed.get(deployment) is not None:
+                ts = progressed[deployment]
+            images = _images(replica_set)
+            if since <= ts <= until:
+                rollouts.append(Rollout(
+                    deployment=deployment,
+                    revision=str(revision),
+                    ts=ts,
+                    images=images,
+                    previous_images=previous,
+                    replicas=getattr(replica_set.spec, "replicas", None) or 0,
+                    current=current,
+                    reused=reused,
+                    change_cause=annotations.get(_CHANGE_CAUSE),
+                ))
+            previous = images
+    return sorted(rollouts, key=lambda r: (r.ts, r.deployment, int(r.revision)))

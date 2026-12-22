@@ -39,10 +39,17 @@ globs:
 - `run_all_deployments()` / `signalpilot size`; LLM optional via `narrate/deps.py`
 
 ## Window analysis (1.1)
-- `analysis/window.py`: parse/validate `TimeWindow`, step, `peak_per_series`; `analysis/window_collect.py`: source selection, coverage, minimum data rule; `AnalysisPipeline._execute_window` shares `_finish` with deploy mode
+- `analysis/window.py`: parse/validate `TimeWindow`, step, `peak_per_series`; `analysis/window_collect.py`: source selection, coverage, minimum data rule
 - Current-state sources (`kube_api`, `metrics_server`, `cadvisor`, `network`) only when the window ended within `snapshot_tolerance_s` (300 s); historical windows need Prometheus
 - Every collector `collect()` accepts `until_ts`; logs use `collect_window()` (timestamp split); regressions compare baseline vs window
 - Usage errors exit 2 and name flag + raw value; analysis/gate failures exit 1
+
+## Record / replay / load-test / MCP (1.2)
+- Pipeline = `collect(options) -> Recording` (collector output, `perfsage.signalpilot.recording/1`) then `_analyse`; `replay(recording)` never persists. New analysis behaviour must live after collection or replay diverges
+- Golden fixtures `tests/fixtures/recordings` (one per `deploy/samples` manifest) + `tests/fixtures/recordings.expected.json` from the live run (outside the dir: `mcp --replay` loads every file in it); re-record with `scripts/record_golden_fixtures.py` on k3s when rules change on purpose
+- Load-test mode: `LoadTestManager` samples with `ClusterSampler` (no Prometheus) and `merge_samples` adds peaks, vanished pods, events and logs of gone containers into the window collection (`loadtest` coverage); readings keep their read time so an explicit earlier end uses only readings up to end + one interval
+- Web: `LocalOnlyMiddleware` (Host allow-list `web_allowed_hosts`, same-Origin); tests get `testserver` via the autouse fixture in `tests/conftest.py`
+- MCP (`mcp>=2.4`: `mcp.server.mcpserver.MCPServer`, not FastMCP): tools return `render()` text (clean + bounded 60 kB); expected errors -> `ToolInputError` -> `ToolError`; `get_settings()` creates the DB, so read-only paths use `Settings()`
 
 ## JSON contract
 - `--format json`: stdout is only the `perfsage.signalpilot.analysis/1.0` envelope (`report/json_envelope.py`); human text and errors to stderr; see `docs/JSON_OUTPUT.md`

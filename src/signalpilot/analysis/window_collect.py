@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from signalpilot.analysis.window import TimeWindow, choose_step, peak_per_series
-from signalpilot.collectors.logs import LogsCollector, WindowLogs
+from signalpilot.collectors.logs import LogsCollector, WindowLogs, _split_timestamped
 from signalpilot.collectors.registry import (
     CollectionResult,
     CollectorDoneCallback,
@@ -17,6 +17,9 @@ from signalpilot.collectors.registry import (
 from signalpilot.config import Settings
 from signalpilot.kubernetes.pod_selector import PodSelector
 from signalpilot.models import AnalysisWindow, Signal, SignalSource, SourceCoverage
+
+if TYPE_CHECKING:
+    from signalpilot.analysis.loadtest import SampledEvidence
 
 SNAPSHOT_SOURCES = frozenset({"kube_api", "metrics_server", "cadvisor", "network"})
 EVENT_RETENTION = timedelta(hours=1)
@@ -37,6 +40,8 @@ class WindowCollection:
     degraded: bool
     baseline_reliable: bool = True
     incomplete_window_logs: str = ""
+    # "pod/container" of every container whose logs were read
+    log_containers: tuple[str, ...] = ()
 
 
 def collect_for_window(
@@ -51,13 +56,18 @@ def collect_for_window(
     logs: LogsCollector,
     now: datetime,
     on_collector_done: Optional[CollectorDoneCallback] = None,
+    sampled: bool = False,
 ) -> WindowCollection:
-    """Run every source that can describe ``[baseline.start, window.end]``."""
+    """Run every source that can describe ``[baseline.start, window.end]``.
+
+    *sampled* means the current-state sources were sampled during the window (load-test
+    mode), so an old window does not need Prometheus.
+    """
     step_s = choose_step(baseline.start, window.end)
     ended_ago_s = (now - window.end).total_seconds()
     include_snapshot = ended_ago_s <= settings.snapshot_tolerance_s
     registered = registry.registered_names()
-    if not include_snapshot and "prometheus" not in registered:
+    if not include_snapshot and not sampled and "prometheus" not in registered:
         reason = registry.unavailable.get("prometheus")
         raise InsufficientDataError(
             f"Analysing a window that ended {ended_ago_s / 60:.0f} min ago needs Prometheus; "
@@ -100,6 +110,7 @@ def collect_for_window(
     window_logs = ""
     baseline_reliable = False
     incomplete_window_logs = ""
+    log_containers: tuple[str, ...] = ()
     try:
         collected_logs = logs.collect_window(namespace, deployment, pod_selector, baseline, window, now)
     except Exception as exc:
@@ -113,6 +124,7 @@ def collect_for_window(
             errors.extend(f"logs: {failure}" for failure in collected_logs.failures)
         baseline_reliable = bool(baseline_logs.strip())
         incomplete_window_logs = collected_logs.incomplete_window_text
+        log_containers = collected_logs.containers
         coverage.append(_logs_coverage(collected_logs, settings))
 
     return WindowCollection(
@@ -133,6 +145,97 @@ def collect_for_window(
         degraded=bool(errors),
         baseline_reliable=baseline_reliable,
         incomplete_window_logs=incomplete_window_logs,
+        log_containers=log_containers,
+    )
+
+
+def merge_samples(
+    collected: WindowCollection, samples: SampledEvidence, window: TimeWindow, namespace: str
+) -> WindowCollection:
+    """Add what was sampled during a load test to the window collection.
+
+    The run's peak replaces a lower final reading of the same level (CPU, memory, disk);
+    pod states, events and logs that the final collection no longer sees are added.
+    Sampled readings are not added to the regression timeline: they have no baseline.
+    """
+    from signalpilot.analysis.loadtest import PEAK_KINDS, _state_key, event_key
+
+    rca = list(collected.rca_signals)
+    peak_index = {
+        _state_key(s): i for i, s in enumerate(rca)
+        if s.kind in PEAK_KINDS and s.value is not None and s.source.value in SNAPSHOT_SOURCES
+    }
+    state_keys = {_state_key(s) for s in rca if s.source != SignalSource.EVENTS}
+    event_keys = {event_key(s) for s in rca if s.source == SignalSource.EVENTS}
+    pods_only_sampled: set[str] = set()
+    # Server-clock cutoff of the run when known; window.end is the producer's clock.
+    late = samples.cutoff or window.end + timedelta(seconds=samples.interval_s)
+    for sampled in samples.signals:
+        if sampled.source.value in SNAPSHOT_SOURCES and sampled.ts > late:
+            continue  # read after the run ended (an earlier explicit end): not evidence for it
+        placed = _place_in_window(sampled, window)
+        if placed is None:
+            continue
+        if placed.source == SignalSource.EVENTS:
+            if event_key(placed) not in event_keys:
+                event_keys.add(event_key(placed))
+                rca.append(placed)
+            continue
+        key = _state_key(placed)
+        if placed.kind in PEAK_KINDS and placed.value is not None:
+            index = peak_index.get(key)
+            if index is None:
+                peak_index[key] = len(rca)
+                rca.append(placed)
+            elif placed.value > (rca[index].value or 0.0):
+                rca[index] = placed
+            continue
+        if key not in state_keys:
+            state_keys.add(key)
+            rca.append(placed)
+            if placed.target.kind == "Pod":
+                pods_only_sampled.add(placed.target.name)
+
+    baseline = TimeWindow(collected.window.baseline_start, collected.window.baseline_end)
+    read = set(collected.log_containers)
+    extra_logs: list[str] = []
+    logs = LogsCollector(None)
+    for key, lines in sorted(samples.logs.items()):
+        if key in read:
+            continue
+        _before, during = _split_timestamped(lines, baseline, window)
+        if not during:
+            continue
+        text = "\n".join(during)
+        extra_logs.append(text)
+        pod_name, _, container_name = key.partition("/")
+        rca.append(logs._signal_for_log(pod_name, namespace, container_name, text, window.end))
+
+    notes = [f"{samples.samples} sample(s) every {samples.interval_s:g}s during the run"]
+    late_by = (samples.first_sample - window.start).total_seconds() if samples.first_sample else 0.0
+    began_late = late_by > samples.interval_s
+    if began_late:
+        notes.append(f"sampling began {late_by:.0f}s after the window start")
+    if pods_only_sampled:
+        notes.append(f"{len(pods_only_sampled)} pod(s) seen only while sampling")
+    if extra_logs:
+        notes.append(f"logs of {len(extra_logs)} container(s) that were gone at the end")
+    notes.extend(samples.failures)
+    status: Literal["ok", "partial", "failed"] = (
+        "failed" if samples.samples == 0 else "partial" if samples.failures or began_late else "ok"
+    )
+    extra_text = "\n".join(extra_logs)
+    return replace(
+        collected,
+        rca_signals=rca,
+        window_logs="\n".join(t for t in (collected.window_logs, extra_text) if t),
+        incomplete_window_logs="\n".join(
+            t for t in (collected.incomplete_window_logs, extra_text) if t
+        ),
+        coverage=[
+            *collected.coverage,
+            SourceCoverage(source="loadtest", status=status, detail="; ".join(notes)),
+        ],
     )
 
 

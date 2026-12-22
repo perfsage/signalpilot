@@ -22,6 +22,14 @@ from signalpilot.models import (
 NOW = datetime(2024, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _web_test_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the dashboard answer FastAPI's TestClient, which sends ``Host: testserver``."""
+    monkeypatch.setenv(
+        "SIGNALPILOT_WEB_ALLOWED_HOSTS", '["127.0.0.1", "localhost", "::1", "testserver"]'
+    )
+
+
 @pytest.fixture
 def sample_target() -> Target:
     return Target(kind="Deployment", namespace="prod", name="api-server")

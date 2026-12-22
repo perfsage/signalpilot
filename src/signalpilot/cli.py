@@ -5,7 +5,9 @@ Commands:
   analyze  — Run full RCA analysis on a namespace/deployment
   watch    — Watch for deploys and auto-analyze (continuous)
   gate     — CI/CD gate: exit non-zero if findings above threshold
-  serve    — Launch web dashboard
+  serve    — Launch web dashboard and load-test mode API (alias: ui)
+  replay   — Analyse a recording (analyze --record) offline
+  mcp      — Read-only MCP server on stdio for agents
   verify   — Compare current state against a saved baseline
   config   — Show or persist user settings (git repo, LLM, Prometheus)
 """
@@ -168,6 +170,7 @@ def _deliver(
     json_mode: bool,
     slack: bool,
     gate: bool,
+    saved: bool = True,
 ) -> None:
     settings = get_settings()
     if json_out:
@@ -175,7 +178,7 @@ def _deliver(
     if json_mode:
         _echo_envelope(analysis)
     elif not quiet:
-        _print_analysis(analysis)
+        _print_analysis(analysis, saved=saved)
     if slack and settings.slack_webhook_url:
         from signalpilot.integrations.slack import send_slack_alert
 
@@ -227,10 +230,26 @@ def analyze(
     baseline_window: Optional[str] = typer.Option(None, "--baseline-window", help=_BASELINE_HELP),
     run_id: Optional[str] = typer.Option(None, "--run-id", help=_RUN_ID_HELP),
     output_format: str = typer.Option("text", "--format", help=_FORMAT_HELP),
+    record: Optional[Path] = typer.Option(
+        None, "--record",
+        help="Also save the collected evidence to this .json or .json.gz file for signalpilot replay",
+    ),
 ) -> None:
     """Run full RCA analysis on a namespace."""
     json_mode = _json_mode(output_format)
     analysis_window, baseline = _window_options(window, baseline_window, run_id)
+    if record is not None:
+        from signalpilot.analysis.recording import RecordingError, check_recording_path
+
+        if all_deployments:
+            raise typer.BadParameter(
+                "recording is per deployment; it cannot be combined with --all-deployments",
+                param_hint="--record",
+            )
+        try:
+            check_recording_path(record)
+        except RecordingError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--record") from exc
     if all_deployments:
         if analysis_window is not None:
             raise typer.BadParameter(
@@ -250,11 +269,72 @@ def analyze(
             window=analysis_window,
             baseline=baseline,
             run_id=run_id,
+            record_to=record,
         )
         analysis = _run_or_exit(
             options, output, pipeline_quiet=quiet, show_errors=not quiet, json_mode=json_mode
         )
     _deliver(analysis, json_out=json_out, quiet=quiet, json_mode=json_mode, slack=slack, gate=gate)
+
+
+@app.command()
+def replay(
+    recording_path: Path = typer.Argument(..., help="Recording written by analyze --record"),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Write HTML report to this path"
+    ),
+    json_out: Optional[Path] = typer.Option(
+        None, "--json-out", help="Write JSON analysis dump to this path"
+    ),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Minimal output"),
+    output_format: str = typer.Option("text", "--format", help=_FORMAT_HELP),
+) -> None:
+    """Analyse a recording again, offline: no cluster is needed and nothing is saved."""
+    from signalpilot.analysis.pipeline import AnalysisPipeline
+    from signalpilot.analysis.recording import RecordingError, read_recording
+
+    json_mode = _json_mode(output_format)
+    try:
+        recording = read_recording(recording_path)
+    except RecordingError as exc:
+        if json_mode:
+            err_console.print(str(exc), markup=False)
+        else:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    analysis = AnalysisPipeline().replay(recording, output, quiet=quiet or json_mode)
+    _deliver(
+        analysis, json_out=json_out, quiet=quiet, json_mode=json_mode, slack=False, gate=False, saved=False
+    )
+
+
+@app.command("mcp")
+def mcp_command(
+    replay_dir: Optional[Path] = typer.Option(
+        None, "--replay",
+        help="Answer from the recordings (*.json, *.json.gz) in this directory instead of the cluster",
+    ),
+) -> None:
+    """Run the read-only MCP server on stdio, for Claude, Cursor and other agents."""
+    try:
+        from signalpilot.mcp.server import build_server
+    except ImportError as exc:
+        if (exc.name or "").split(".")[0] != "mcp":
+            raise
+        err_console.print(
+            "signalpilot mcp needs the MCP SDK: pip install 'perfsage-signalpilot[mcp]'", markup=False
+        )
+        raise typer.Exit(2) from exc
+    from signalpilot.mcp.sources import LiveSource, ReplaySource, Source, ToolInputError
+    from signalpilot.mcp.tools import Investigator
+
+    source: Source
+    try:
+        source = ReplaySource(replay_dir) if replay_dir is not None else LiveSource()
+    except ToolInputError as exc:
+        err_console.print(str(exc), markup=False)
+        raise typer.Exit(2) from exc
+    build_server(Investigator(source)).run("stdio")
 
 
 @app.command()
@@ -328,17 +408,33 @@ def gate(
 def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8080, "--port"),
+    allow_host: list[str] = typer.Option(
+        [], "--allow-host",
+        help="Extra host name the server answers to (repeatable); loopback names are always allowed",
+    ),
 ) -> None:
-    """Launch the web dashboard."""
+    """Launch the web dashboard and the load-test mode API."""
     import uvicorn
 
     from signalpilot.web.app import create_app
 
-    web_app = create_app()
+    allowed = [*get_settings().web_allowed_hosts, *allow_host]
+    wildcard = host in ("0.0.0.0", "::", "")
+    if not wildcard:
+        allowed.append(host)
+    web_app = create_app(allowed_hosts=allowed)
+    if wildcard:
+        console.print(
+            f"[yellow]Listening on every interface, but only these host names are served: "
+            f"{escape(', '.join(dict.fromkeys(allowed)))}. Add others with --allow-host.[/yellow]"
+        )
     console.print(f"[blue]Dashboard v2 at http://{host}:{port}[/blue]")
     console.print("[dim]Hard-refresh (Cmd+Shift+R) if you see an old basic UI[/dim]")
     console.print("[dim]Press Ctrl+C to stop the server[/dim]")
     uvicorn.run(web_app, host=host, port=port)
+
+
+app.command(name="ui", help="Launch the web dashboard and the load-test mode API (alias of serve).")(serve)
 
 
 @app.command()
@@ -503,7 +599,7 @@ def _print_coverage(analysis: Analysis, out: Console) -> None:
             )
 
 
-def _print_analysis(analysis: Analysis) -> None:
+def _print_analysis(analysis: Analysis, saved: bool = True) -> None:
     """Pretty-print analysis to console."""
     if analysis.degraded:
         console.print(
@@ -556,7 +652,8 @@ def _print_analysis(analysis: Analysis) -> None:
     if analysis.narrative:
         console.print(Panel(escape(analysis.narrative[:500]), title="Summary"))
 
-    console.print(f"[dim]Analysis id: {analysis.id} (saved in .signalpilot/signalpilot.db)[/dim]")
+    where = "saved in .signalpilot/signalpilot.db" if saved else "replayed, not saved"
+    console.print(f"[dim]Analysis id: {analysis.id} ({where})[/dim]")
 
 
 @app.command("history")

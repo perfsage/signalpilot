@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from signalpilot.collectors.logs import LogsCollector, redact_secrets
 from signalpilot.models import Severity, SignalKind, SignalSource
 
@@ -66,6 +68,46 @@ class TestRedactSecrets:
         assert "hunter2secret" not in redacted
         assert "abcdefghijklmn" not in redacted
         assert redacted.count("[REDACTED]") >= 2
+
+    @pytest.mark.parametrize(
+        ("raw", "leak"),
+        [
+            ("password=abc,defghij", "defghij"),
+            ("password=p@ss'word123", "word123"),
+            ('{"password": "correct horse battery staple"}', "horse battery staple"),
+            ('{\\"password\\":\\"hunter2hunter2\\"}', "hunter2hunter2"),
+            ("{'pwd': 'abc&defgh'}", "defgh"),
+            ('"x-api-key":"sk-live-0123456789"', "sk-live-0123456789"),
+            ("access_key=AKIAABCDEFGH", "AKIAABCDEFGH"),
+            ("passwd hunter2secret", "hunter2secret"),
+            ('login with password "hunter2hunter2" failed', "hunter2hunter2"),
+            ("using token 'eyJhbGciOiJIUzI1NiJ9.x.y'", "eyJhbGciOiJIUzI1NiJ9"),
+            ('Bearer token "abcdefghijklmnop"', "abcdefghijklmnop"),
+            ("export API_KEY 'sk-live-0123456789'", "sk-live-0123456789"),
+            ('token \\"abcdefghijk\\"', "abcdefghijk"),
+            ('password  "doublespace1"', "doublespace1"),
+            ('token\t"tabbed123456"', "tabbed123456"),
+            ('token "abcdefgh123" not found', "abcdefgh123"),
+            ('password="realpass" not found', "realpass"),
+            ('secret: "s3cr3tvalue1" not found', "s3cr3tvalue1"),
+            ('password "Hunter2Pass" not found', "Hunter2Pass"),
+            ('api_key "sk-abc" not found', "sk-abc"),
+            ('Secret "Hunter2Pass" not found', "Hunter2Pass"),
+            ('client_secret "abc123def" not found', "abc123def"),
+        ],
+    )
+    def test_quoted_and_punctuated_values_are_redacted(self, raw: str, leak: str):
+        redacted = redact_secrets(raw)
+        assert leak not in redacted
+        assert "[REDACTED]" in redacted
+
+    def test_missing_secret_names_stay_readable(self):
+        raw = 'Error: secret "db-credentials" not found'
+        assert redact_secrets(raw) == raw
+
+    def test_redaction_keeps_the_rest_of_a_json_line(self):
+        raw = '{"password": "hunter2hunter2", "user": "bob"}'
+        assert redact_secrets(raw) == '{"password": [REDACTED], "user": "bob"}'
 
     def test_authorization_header_key_preserved(self):
         raw = "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig"

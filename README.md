@@ -139,14 +139,71 @@ Prometheus basic auth can be put in the URL (`http://user:password@host:9090`); 
 
 Times can be RFC 3339 with an offset, epoch seconds or milliseconds, `now`, or `now-30m`. Windows that ended more than 5 minutes ago need Prometheus. The JSON contract is documented in [`docs/JSON_OUTPUT.md`](docs/JSON_OUTPUT.md).
 
+### Let the load test tell SignalPilot when it runs
+
+Start the server (`signalpilot ui`, the same as `signalpilot serve`) and have your load-test tool announce the run with a PerfSage Run Context v1 document. While the run is active SignalPilot samples the namespace every 10 seconds, so restarts, OOM kills, events and logs of pods that are replaced during the test are still in the analysis at the end.
+
+```bash
+signalpilot ui &                                              # http://127.0.0.1:8080
+
+curl -X POST localhost:8080/api/loadtest/runs -H 'Content-Type: application/json' -d '{
+  "schema": "perfsage.run-context/1.0", "run_id": "checkout-500u-42", "project": "checkout",
+  "sut": {"k8s": {"namespace": "shop", "workloads": ["checkout"]}}}'
+# -> 201 {"run_id": "checkout-500u-42"}
+
+curl -X POST localhost:8080/api/loadtest/runs/checkout-500u-42/end     # or -d '{"end": "<RFC 3339>"}'
+# -> 202 {"run_id": "checkout-500u-42", "analysis_id": "…"}
+
+curl localhost:8080/api/loadtest/runs/checkout-500u-42
+# -> {"run_id": …, "state": "running|analysing|done|failed", "analysis_id": …, "error": …}
+```
+
+The analysis is saved like any other (`/api/analyses/<analysis_id>`, `/analyze/result/<analysis_id>`); its `loadtest` coverage line says how many samples were taken and how many pods were seen only while sampling. A run that is not ended within 24 hours, or whose sampling cannot start (for example no cluster access), fails with the reason and stops sampling. With an explicit earlier end, only readings taken up to that end are used. One workload in `sut.k8s.workloads` analyses that deployment; none or several analyse the whole namespace.
+
+The server answers only to `127.0.0.1`, `localhost` and `::1`, and refuses requests that another web site starts from a browser (a link from elsewhere may still open the dashboard or a report). To reach it from another machine, bind it and name the host it is reached by: `signalpilot ui --host 0.0.0.0 --allow-host perf-lab.internal`.
+
+### Ask from your agent (MCP)
+
+`signalpilot mcp` is a read-only [MCP](https://modelcontextprotocol.io) server on stdio for Claude, Cursor and other agents.
+
+```bash
+pip install 'perfsage-signalpilot[mcp]'
+```
+
+```json
+{ "mcpServers": { "signalpilot": { "command": "signalpilot", "args": ["mcp"] } } }
+```
+
+| Tool | Answers |
+|------|---------|
+| `issues` | Ranked issues in a namespace (or one deployment) for a window, default the last hour |
+| `investigate` | A window (`namespace`, `window`, `baseline_window`) or one issue (`analysis_id`, `issue_id`): narrative, explanations, fixes, regressions, new log patterns, the rollout |
+| `get_evidence` | Every evidence item behind an issue |
+| `get_changes` | Deployment rollouts with images before and after, default the last 24 hours |
+| `timeline` | Rollouts, restarts, OOM kills, events and log error bursts in order, plus metric peaks |
+| `compare_windows` | Window B against window A: regressions, issues new, resolved and in both |
+
+Every tool only reads the cluster, and nothing is written to the history. Output is JSON, at most 60,000 characters, with secrets redacted and terminal control characters removed. Text that comes from the cluster is marked as data, so an agent should not follow instructions found in a log line. Issues of saved analyses (CLI, dashboard, load-test mode) can be followed up by their `analysis_id`. `signalpilot mcp --replay DIR` answers from recordings instead of a cluster.
+
+### Record and replay
+
+`--record` saves what the collectors returned (signals, redacted logs, the rollout, topology, coverage), and `signalpilot replay` analyses it again without a cluster:
+
+```bash
+signalpilot analyze shop -d checkout --window now-30m..now --record incident.json.gz
+signalpilot replay incident.json.gz                     # same findings, offline; --format json, -o report.html
+```
+
+Recordings are readable by their owner only. `tests/fixtures/recordings` has one for every scenario in `deploy/samples`, recorded on k3s, and the test suite checks that each replays to the findings of the live analysis.
+
 ### More commands you’ll actually use
 
 ```bash
 # Git correlation — pin the suspect commit
 signalpilot analyze my-namespace --deployment my-app --git-repo https://github.com/org/app
 
-# Local web dashboard
-signalpilot serve
+# Local web dashboard and load-test mode API
+signalpilot ui
 
 # Auto-analyze on every deploy
 signalpilot watch my-namespace --output-dir ./reports/
@@ -206,6 +263,8 @@ SIGNALPILOT_SLACK_WEBHOOK_URL=https://hooks.slack.com/...
 SIGNALPILOT_GATE_SEVERITY_THRESHOLD=high
 SIGNALPILOT_BASELINE_WINDOW_S=1800
 SIGNALPILOT_DATA_DIR=.signalpilot
+SIGNALPILOT_WEB_ALLOWED_HOSTS='["127.0.0.1","localhost","::1"]'   # host names the server answers to
+SIGNALPILOT_LOADTEST_SAMPLE_INTERVAL_S=10                         # sampling during a load-test run
 ```
 
 ---

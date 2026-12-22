@@ -1,10 +1,10 @@
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
-from datetime import datetime, timezone
 
 from signalpilot.collectors.registry import CollectorRegistry, InsufficientDataError
-from signalpilot.models import Signal, SignalKind, SignalSource, Severity, Target
+from signalpilot.models import Severity, Signal, SignalKind, SignalSource, Target
 
 
 def _signal() -> Signal:

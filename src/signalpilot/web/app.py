@@ -1019,12 +1019,11 @@ def create_app() -> FastAPI:
                     )
                     return
                 try:
-                    from signalpilot.analysis.options import AnalysisOptions
-                    from signalpilot.cli import _run_analysis
-                    from signalpilot.report.html import generate_html_report
-
                     from kubernetes import client as kc
                     from kubernetes.client.exceptions import ApiException
+
+                    from signalpilot.analysis.options import AnalysisOptions
+                    from signalpilot.report.html import generate_html_report
 
                     _load_kube()
 

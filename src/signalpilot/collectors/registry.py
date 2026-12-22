@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from signalpilot.collectors.base import BaseCollector
-
-logger = logging.getLogger(__name__)
 from signalpilot.collectors.cadvisor import CAdvisorCollector
 from signalpilot.collectors.events import EventsCollector
 from signalpilot.collectors.kube_api import KubeApiCollector
@@ -19,6 +17,8 @@ from signalpilot.collectors.network import NetworkCollector
 from signalpilot.collectors.prometheus import PrometheusCollector
 from signalpilot.kubernetes.pod_selector import PodSelector, resolve_pod_selector
 from signalpilot.models import Signal
+
+logger = logging.getLogger(__name__)
 
 _CORE_COLLECTORS = frozenset({"kube_api", "events"})
 

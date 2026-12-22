@@ -5,12 +5,27 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from signalpilot.analysis.options import AnalysisOptions
 from signalpilot.config import get_settings
 from signalpilot.models import Analysis
+
+if TYPE_CHECKING:
+    from signalpilot.config import Settings
+    from signalpilot.kubernetes.pod_selector import PodSelector
+    from signalpilot.models import (
+        AnalysisWindow,
+        DeployChange,
+        LogCluster,
+        RegressionWindow,
+        Signal,
+        SourceCoverage,
+    )
+    from signalpilot.timeline import SignalTimeline
+    from signalpilot.topology import TopologyBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +93,6 @@ class AnalysisPipeline:
         from signalpilot.collectors.registry import CollectorRegistry, InsufficientDataError
         from signalpilot.detect.regression import detect_regressions
         from signalpilot.kubernetes.pod_selector import resolve_pod_selector
-        from signalpilot.narrate.template import generate_narrative
-        from signalpilot.rca.engine import RcaEngine
-        from signalpilot.report.html import generate_html_report
-        from signalpilot.storage.analysis_store import AnalysisStore
         from signalpilot.timeline import SignalTimeline
         from signalpilot.topology import TopologyBuilder
 
@@ -171,6 +182,20 @@ class AnalysisPipeline:
                 current=done,
                 total=total,
                 collector=name,
+            )
+
+        if options.window is not None:
+            return self._execute_window(
+                options,
+                output,
+                quiet,
+                on_progress,
+                settings=settings,
+                pod_selector=pod_selector,
+                analysis_id=analysis_id,
+                timeline=timeline,
+                collector_progress=collector_progress,
+                collection_errors=collection_errors,
             )
 
         registry = CollectorRegistry(settings)
@@ -272,6 +297,195 @@ class AnalysisPipeline:
         else:
             regressions = []
 
+        return self._finish(
+            options,
+            output,
+            quiet,
+            on_progress,
+            analysis_id=analysis_id,
+            timeline=timeline,
+            signals=signals,
+            log_clusters=log_clusters,
+            regressions=regressions,
+            deploy_change=deploy_change,
+            topology=topo,
+            sources_used=registry.available_collector_names(),
+            sources_succeeded=collection.succeeded,
+            collection_errors=collection_errors,
+            degraded=degraded,
+        )
+
+    def _execute_window(
+        self,
+        options: AnalysisOptions,
+        output: Optional[Path],
+        quiet: bool,
+        on_progress: Optional[ProgressCallback],
+        *,
+        settings: Settings,
+        pod_selector: PodSelector,
+        analysis_id: str,
+        timeline: SignalTimeline,
+        collector_progress: Callable[[str, int, int], None],
+        collection_errors: list[str],
+    ) -> Analysis:
+        from signalpilot.analysis.logs import cluster_logs
+        from signalpilot.analysis.window import default_baseline
+        from signalpilot.analysis.window_collect import collect_for_window
+        from signalpilot.collectors.deploy import get_deploy_change
+        from signalpilot.collectors.logs import LogsCollector
+        from signalpilot.collectors.registry import CollectorRegistry
+        from signalpilot.detect.regression import detect_regressions
+        from signalpilot.models import SourceCoverage
+        from signalpilot.topology import TopologyBuilder
+
+        assert options.window is not None
+        window = options.window
+        baseline = options.baseline or default_baseline(window)
+        namespace = options.namespace
+        deployment = options.deployment
+
+        registry = CollectorRegistry(settings)
+        registry.register_defaults(include_logs=False)
+        self._emit(
+            on_progress,
+            phase="observe",
+            step_id="collect",
+            pct=10,
+            label="Collecting signals for the window…",
+        )
+        collected = collect_for_window(
+            namespace,
+            deployment,
+            window,
+            baseline,
+            settings=settings,
+            pod_selector=pod_selector,
+            registry=registry,
+            logs=LogsCollector(settings, tail_lines=settings.log_tail_lines),
+            now=datetime.now(timezone.utc),
+            on_collector_done=collector_progress,
+        )
+        collection_errors.extend(collected.errors)
+        coverage = list(collected.coverage)
+
+        self._emit(
+            on_progress,
+            phase="correlate",
+            step_id="logs",
+            pct=50,
+            label="Clustering window logs…",
+        )
+        log_clusters = (
+            cluster_logs(
+                collected.baseline_logs,
+                collected.window_logs,
+                max_clusters=settings.log_max_clusters,
+            )
+            if (collected.baseline_logs or collected.window_logs)
+            else []
+        )
+
+        deploy_change = None
+        if deployment:
+            try:
+                candidate = get_deploy_change(namespace, deployment, settings)
+                deploy_time = None
+                if candidate is not None:
+                    deploy_time = candidate.deploy_time
+                    if deploy_time.tzinfo is None:
+                        deploy_time = deploy_time.replace(tzinfo=timezone.utc)
+                if candidate is not None and deploy_time is not None and (
+                    baseline.start <= deploy_time <= window.end
+                ):
+                    git_repo = options.git_repo or settings.resolve_git_repo(namespace, deployment)
+                    if git_repo:
+                        from signalpilot.collectors.git import enrich_deploy_change
+
+                        candidate = enrich_deploy_change(
+                            candidate,
+                            git_repo,
+                            pod_annotations=candidate.pod_annotations,
+                            pod_labels=candidate.pod_labels,
+                        )
+                    deploy_change = candidate
+                    coverage.append(SourceCoverage(
+                        source="deploy", status="ok", detail=f"rollout at {deploy_time.isoformat()}"
+                    ))
+                else:
+                    coverage.append(SourceCoverage(
+                        source="deploy", status="skipped", detail="no rollout inside the window"
+                    ))
+            except Exception as exc:
+                collection_errors.append(f"deploy diff: {exc}")
+                coverage.append(SourceCoverage(source="deploy", status="failed", detail=str(exc)))
+                logger.warning("Deploy change detection failed: %s", exc)
+
+        self._emit(
+            on_progress,
+            phase="correlate",
+            step_id="regress",
+            pct=62,
+            label="Comparing the window with its baseline…",
+        )
+        topo = TopologyBuilder(settings)
+        try:
+            topo.build(namespace)
+        except Exception as exc:
+            collection_errors.append(f"topology: {exc}")
+            logger.warning("Topology build failed: %s", exc)
+
+        timeline.add(collected.timeline_signals)
+        before = timeline.signals(since=baseline.start, until=baseline.end - timedelta(microseconds=1))
+        after = timeline.signals(since=window.start, until=window.end)
+        regressions = detect_regressions(before, after)
+
+        return self._finish(
+            options,
+            output,
+            quiet,
+            on_progress,
+            analysis_id=analysis_id,
+            timeline=timeline,
+            signals=collected.rca_signals,
+            log_clusters=log_clusters,
+            regressions=regressions,
+            deploy_change=deploy_change,
+            topology=topo,
+            sources_used=[c.source for c in coverage if c.status != "skipped"],
+            sources_succeeded=collected.succeeded,
+            collection_errors=collection_errors,
+            degraded=collected.degraded,
+            window=collected.window,
+            coverage=coverage,
+        )
+
+    def _finish(
+        self,
+        options: AnalysisOptions,
+        output: Optional[Path],
+        quiet: bool,
+        on_progress: Optional[ProgressCallback],
+        *,
+        analysis_id: str,
+        timeline: SignalTimeline,
+        signals: list[Signal],
+        log_clusters: list[LogCluster],
+        regressions: list[RegressionWindow],
+        deploy_change: Optional[DeployChange],
+        topology: TopologyBuilder,
+        sources_used: list[str],
+        sources_succeeded: list[str],
+        collection_errors: list[str],
+        degraded: bool,
+        window: Optional[AnalysisWindow] = None,
+        coverage: Optional[list[SourceCoverage]] = None,
+    ) -> Analysis:
+        from signalpilot.narrate.template import generate_narrative
+        from signalpilot.rca.engine import RcaEngine
+        from signalpilot.report.html import generate_html_report
+        from signalpilot.storage.analysis_store import AnalysisStore
+
         self._emit(
             on_progress,
             phase="explain",
@@ -280,21 +494,27 @@ class AnalysisPipeline:
             label="Running RCA engine…",
         )
 
-        sources_used = registry.available_collector_names()
         engine = RcaEngine()
         analysis = engine.analyze(
-            namespace=namespace,
+            namespace=options.namespace,
             signals=signals,
             log_clusters=log_clusters,
             regressions=regressions,
             deploy_change=deploy_change,
-            topology=topo,
-            deployment=deployment,
+            topology=topology,
+            deployment=options.deployment,
             sources_used=sources_used,
-            sources_succeeded=collection.succeeded,
+            sources_succeeded=sources_succeeded,
             collection_errors=collection_errors,
             degraded=degraded,
             analysis_id=analysis_id,
+        )
+        analysis = analysis.model_copy(
+            update={
+                "run_id": options.run_id,
+                "window": window,
+                "source_coverage": coverage or [],
+            }
         )
 
         narrative = generate_narrative(analysis)

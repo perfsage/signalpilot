@@ -17,10 +17,9 @@ runs range queries and returns one signal per sample point.
 from __future__ import annotations
 
 import math
-import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -36,8 +35,6 @@ COMMON_PROMETHEUS_URLS = [
     "http://kube-prometheus-stack-prometheus:9090",
     "http://monitoring-prometheus:9090",
 ]
-
-_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*://)?(.*)@")
 
 Point = tuple[dict[str, str], datetime, float]
 Fetch = Callable[[str], list[Point]]
@@ -55,12 +52,19 @@ def _selector(namespace: str, deployment: Optional[str]) -> str:
 
 
 def split_userinfo(url: str) -> tuple[str, Optional[tuple[str, str]]]:
-    """Split ``user:password@`` off *url*: (URL without it, basic-auth pair or None)."""
-    match = _USERINFO_RE.match(url)
-    if not match:
+    """Split ``user:password@`` off *url*'s netloc: (URL without it, basic-auth pair or None)."""
+    schemeless = "://" not in url
+    try:
+        parts = urlsplit(f"//{url}" if schemeless else url)
+        parts.port  # raises for e.g. an unencoded "/" inside a password
+    except ValueError:
+        return ("<unparseable URL redacted>" if "@" in url else url), None
+    if "@" not in parts.netloc:
         return url, None
-    username, _, password = match.group(2).partition(":")
-    return (match.group(1) or "") + url[match.end():], (unquote(username), unquote(password))
+    userinfo, _, host = parts.netloc.rpartition("@")
+    username, _, password = userinfo.partition(":")
+    clean = urlunsplit(parts._replace(netloc=host))
+    return clean[2:] if schemeless else clean, (unquote(username), unquote(password))
 
 
 def _error_ratio_queries(selector: str, rate_range: str) -> list[str]:
@@ -193,13 +197,16 @@ class PrometheusCollector(BaseCollector):
         signals: list[Signal] = []
         signals.extend(self._collect_cpu_throttle(namespace, deployment, fetch, rate_range, floor))
         signals.extend(self._collect_mem_working_set(namespace, deployment, fetch))
-        signals.extend(self._collect_error_rate(namespace, deployment, fetch, rate_range, floor))
-        signals.extend(self._collect_latency(namespace, deployment, fetch, rate_range, ranged))
+        signals.extend(self._collect_error_rate(namespace, deployment, fetch, rate_range, floor, until_ts))
+        signals.extend(self._collect_latency(namespace, deployment, fetch, rate_range, ranged, until_ts))
         return signals
 
-    def query(self, promql: str) -> list[dict[str, Any]]:
-        """Execute a PromQL instant query and return ``data.result``."""
-        return self._get("/api/v1/query", {"query": promql})
+    def query(self, promql: str, at_ts: Optional[float] = None) -> list[dict[str, Any]]:
+        """Execute a PromQL instant query (at *at_ts*, default now) and return ``data.result``."""
+        params = {"query": promql}
+        if at_ts is not None:
+            params["time"] = f"{at_ts:.3f}"
+        return self._get("/api/v1/query", params)
 
     def query_range(
         self, promql: str, start_ts: float, end_ts: float, step_s: int
@@ -299,7 +306,8 @@ class PrometheusCollector(BaseCollector):
         return signals
 
     def _collect_error_rate(
-        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, floor: float
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, floor: float,
+        at_ts: Optional[float],
     ) -> list[Signal]:
         """HTTP 5xx ratio per pod, if application request counters exist."""
         queries = _error_ratio_queries(_selector(namespace, deployment), rate_range)
@@ -333,13 +341,13 @@ class PrometheusCollector(BaseCollector):
                 break
         if deployment and not scoped_series:
             self._note_missing_pod_label(
-                "error rate", deployment,
-                _error_ratio_queries(_selector(namespace, None), rate_range), fetch,
+                "error rate", namespace, ("http_requests_total", "requests_total"), at_ts
             )
         return signals
 
     def _collect_latency(
-        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, ranged: bool
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str, ranged: bool,
+        at_ts: Optional[float],
     ) -> list[Signal]:
         """p95/p99 latency from request duration histograms, if they exist."""
         selector = _selector(namespace, deployment)
@@ -372,17 +380,31 @@ class PrometheusCollector(BaseCollector):
                     break
         if deployment and not scoped_series:
             self._note_missing_pod_label(
-                "latency", deployment,
-                _latency_queries("0.95", _selector(namespace, None), rate_range), fetch,
+                "latency", namespace,
+                ("http_request_duration_seconds_bucket", "request_duration_seconds_bucket"), at_ts,
             )
         return signals
 
     def _note_missing_pod_label(
-        self, family: str, deployment: str, namespace_queries: list[str], fetch: Fetch
+        self,
+        family: str,
+        namespace: str,
+        metric_names: tuple[str, ...],
+        at_ts: Optional[float],
     ) -> None:
-        """Note when the namespace has these metrics but they carry no ``pod`` label."""
-        if any("pod" not in metric for q in namespace_queries for metric, _, _ in fetch(q)):
-            self.notes.append(
-                f"{family} metrics have no 'pod' label, so they cannot be scoped to deployment "
-                f"'{deployment}' and were left out"
-            )
+        """Note when the namespace has these metrics without a ``pod`` label.
+
+        This is only a diagnostic: a failing query is noted and never fails the collection.
+        """
+        for metric in metric_names:
+            try:
+                found = self.query(f'count({metric}{{namespace="{namespace}",pod=""}})', at_ts)
+            except PrometheusQueryError as exc:
+                self.notes.append(f"{family}: could not check for unlabelled metrics: {exc}")
+                return
+            if found:
+                self.notes.append(
+                    f"{family}: the namespace has {metric} series without a 'pod' label that "
+                    "cannot be attributed to any deployment, so they are not included"
+                )
+                return

@@ -106,6 +106,7 @@ class SettingsUpdate(BaseModel):
     prometheus_url: Optional[str] = None
     default_git_repo: Optional[str] = None
     auto_ai_narrative: Optional[bool] = None
+    clear_prometheus_credentials: bool = False
 
 
 def _render_dashboard() -> str:
@@ -499,6 +500,10 @@ select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
     <div class="fgroup">
       <label for="prom-url">Prometheus URL</label>
       <input type="text" id="prom-url" placeholder="http://prometheus:9090 (optional)">
+      <label for="clear-prom-creds" style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+        <input type="checkbox" id="clear-prom-creds" style="width:auto">
+        Clear stored Prometheus credentials
+      </label>
     </div>
 
     <div class="fgroup">
@@ -761,6 +766,7 @@ async function saveAI() {
   };
   if (key) payload.llm_api_key = key;
   if (prom) payload.prometheus_url = prom;
+  if (document.getElementById('clear-prom-creds').checked) payload.clear_prometheus_credentials = true;
   if (git) payload.default_git_repo = git;
   try {
     const r = await fetch('/api/settings', {
@@ -769,6 +775,7 @@ async function saveAI() {
       body: JSON.stringify(payload),
     });
     if (!r.ok) throw new Error(await r.text());
+    document.getElementById('clear-prom-creds').checked = false;
     document.getElementById('save-ok').style.display = 'block';
     setAIOn(true);
     setTimeout(closeAI, 1300);
@@ -1008,9 +1015,13 @@ def create_app() -> FastAPI:
 
         settings = get_settings()
         cfg = load_user_config(Path(settings.data_dir))
-        updates = payload.model_dump(exclude_none=True)
+        updates = payload.model_dump(exclude_none=True, exclude={"clear_prometheus_credentials"})
         current = cfg.prometheus_url or settings.prometheus_url
-        if current and updates.get("prometheus_url") == split_userinfo(current)[0]:
+        if payload.clear_prometheus_credentials:
+            target = updates.get("prometheus_url") or current
+            if target:
+                updates["prometheus_url"] = split_userinfo(target)[0]
+        elif current and updates.get("prometheus_url") == split_userinfo(current)[0]:
             # The form posts back the redacted URL; keep the stored one with its credentials.
             del updates["prometheus_url"]
         if updates:

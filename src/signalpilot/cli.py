@@ -315,6 +315,7 @@ def gate(
     if json_mode:
         _echo_envelope(analysis)
     out.print(md_summary, markup=False)
+    _print_coverage(analysis, out)
 
     if not passed:
         reason = "degraded collection" if analysis.degraded else f"{threshold.upper()}+ findings"
@@ -482,6 +483,17 @@ def config_set(
     console.print(f"[green]Saved {key} to {escape(str(data_dir / 'config.json'))}[/green]")
 
 
+def _print_coverage(analysis: Analysis, out: Console) -> None:
+    """List the sources that could only partly, or not at all, describe what was asked."""
+    for coverage in analysis.source_coverage:
+        if coverage.status in ("partial", "failed"):
+            name = coverage.source.replace("_", " ").capitalize()
+            out.print(
+                f"{name} {coverage.status}: {coverage.detail}",
+                style="yellow", markup=False, highlight=False, soft_wrap=True,
+            )
+
+
 def _print_analysis(analysis: Analysis) -> None:
     """Pretty-print analysis to console."""
     if analysis.degraded:
@@ -491,6 +503,8 @@ def _print_analysis(analysis: Analysis) -> None:
                 title="Collection Health",
             )
         )
+
+    _print_coverage(analysis, console)
 
     if not analysis.findings:
         console.print(

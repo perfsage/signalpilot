@@ -870,6 +870,19 @@ body {
   </div>
   {% endif %}
 
+  {% set limited = analysis.source_coverage | selectattr('status', 'in', ['partial', 'failed']) | list %}
+  {% if limited and not analysis.window %}
+  <div class="section-heading" id="coverage">⚠️ Coverage Notes</div>
+  <div class="summary-panel">
+    <table class="coverage-table">
+      <tr><th>Source</th><th>Coverage</th><th>Detail</th></tr>
+      {% for c in limited %}
+      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
+
   {# Executive summary — structured, scannable (not a wall of text) #}
   <div class="section-heading" id="summary">📋 Executive Summary</div>
   <div class="summary-panel">

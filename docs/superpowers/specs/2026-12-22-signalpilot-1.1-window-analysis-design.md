@@ -149,7 +149,7 @@ The HTML report autoescapes every value (the template's `.j2` suffix previously 
 
 **Strict JSON.** The envelope is written with `allow_nan=False`; a NaN or infinite number fails with exit 1 and a stderr message naming its JSON path. Time values outside the supported range are usage errors (exit 2).
 
-**Metrics without a `pod` label.** If a deployment-scoped error-rate or latency query is empty while the namespace has that metric without a `pod` label, Prometheus coverage is `partial` with a note; the analysis is not degraded.
+**Metrics without a `pod` label.** If a deployment-scoped error-rate or latency query is empty, one instant `count(metric{namespace,pod=""})` per metric (at the window end) checks for unlabelled series. If there are any, or the check itself fails, Prometheus coverage is `partial` with a note; the analysis is never degraded or failed by this check. Partial and failed coverage is shown on the console and in the HTML report with or without a window. A failed previous-log read makes that container's baseline incomplete.
 
 **Credentials.** `user:password@` in the Prometheus URL is sent as basic auth and removed from every URL shown in errors, logs, JSON, HTML, `config show` and the settings API.
 

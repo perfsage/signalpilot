@@ -198,6 +198,8 @@ def _response(result: list[dict[str, Any]]) -> MagicMock:
 def _fake_prometheus(namespace_wide_metric: dict[str, str]):
     def fake_get(url: str, params: dict[str, str], timeout: float) -> MagicMock:
         query = params["query"]
+        if 'pod=""' in query and "pod" in namespace_wide_metric:
+            return _response([])
         app_metric = "http_requests_total" in query or "request_duration" in query
         if app_metric and "pod=~" not in query:
             sample: dict[str, Any] = (
@@ -221,7 +223,7 @@ def _collect_with_notes(metric: dict[str, str]) -> PrometheusCollector:
 def test_missing_pod_label_is_noted() -> None:
     notes = _collect_with_notes({}).notes
     assert len(notes) == 2
-    assert all("no 'pod' label" in n and "'api'" in n for n in notes)
+    assert all("without a 'pod' label" in n for n in notes)
     assert notes[0].startswith("error rate") and notes[1].startswith("latency")
 
 
@@ -260,7 +262,7 @@ def test_note_reaches_coverage_without_degrading(data_dir: Path, window: TimeWin
         )
     coverage = {c.source: c for c in analysis.source_coverage}["prometheus"]
     assert coverage.status == "partial"
-    assert "no 'pod' label" in coverage.detail
+    assert "without a 'pod' label" in coverage.detail
     assert analysis.degraded is False
     assert analysis.collection_errors == []
 

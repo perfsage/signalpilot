@@ -446,6 +446,7 @@ class LogsCollector(BaseCollector):
                     unexpected_failure = unexpected_failure or _is_unexpected(exc)
                     continue
                 reads = [raw.splitlines()]
+                previous_missing = False
                 if _restart_count(pod, container.name) > 0:
                     try:
                         previous = _read_pod_log_safe(
@@ -462,6 +463,7 @@ class LogsCollector(BaseCollector):
                     except Exception as exc:
                         failures.append(f"{pod_name}/{container.name} (previous): {exc}")
                         unexpected_failure = unexpected_failure or _is_unexpected(exc)
+                        previous_missing = True
                     else:
                         reads.insert(0, previous.splitlines())
                 before: list[str] = []
@@ -476,7 +478,7 @@ class LogsCollector(BaseCollector):
                 if during:
                     text = redact_secrets("\n".join(during))
                     window_parts.append(text)
-                    if not all(
+                    if previous_missing or not all(
                         _reaches_back_to(lines, baseline.start, self._tail_lines) for lines in reads
                     ):
                         incomplete_parts.append(text)

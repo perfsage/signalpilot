@@ -98,7 +98,7 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 |---|---|---|
 | Prometheus | historical | Range query over `[baseline_start, end]` at `step_s`. Every point becomes a timeline signal (for regression detection); RCA rules receive **one peak signal per series** inside the analysis window. |
 | Events | historical | Keep events whose first-to-last occurrence overlaps `[baseline_start, end]`; an event still repeating through the window reaches the RCA rules, with the original times in its message and labels. Coverage is `partial` when `baseline_start` is more than 1 h ago. |
-| Logs | historical | Read with `since_seconds = now − baseline_start` and `timestamps=True` (capped by `log_tail_lines`). Lines are split by timestamp into baseline and analysis text for drain3 clustering; lines after `end` are dropped. A container that simply has no logs (HTTP 400/404) makes coverage `partial` without degrading; the analysis is degraded only when every container read fails or on other API errors (401, 403, 5xx, transport). Coverage is `partial` when the tail cap was hit; only pods that still exist can be read. |
+| Logs | historical | Read with `since_seconds = now − baseline_start` and `timestamps=True` (capped by `log_tail_lines`). Lines are split by timestamp into baseline and analysis text for drain3 clustering; lines after `end` are dropped. For restarted containers the previous (terminated) log is read too, so pre-restart stack traces are included. A container that simply has no logs (HTTP 400/404) makes coverage `partial` without degrading; the analysis is degraded only when every container read fails or on other API errors (401, 403, 5xx, transport). Coverage is `partial` when the tail cap was hit; only pods that still exist can be read. |
 | kube_api, metrics-server, cAdvisor, network | current state | Used only when the window ended within `snapshot_tolerance_s` (default 300 s) of now; otherwise skipped with the reason in coverage. kube_api stamps pod creation time, not event time, so its signals cannot be filtered by window. |
 | Deploy diff + git | context | Included only when the rollout time is inside `[baseline_start, end]`; otherwise coverage says "no rollout inside the window". |
 
@@ -146,6 +146,14 @@ The HTML report autoescapes every value (the template's `.j2` suffix previously 
 | `report/templates/report.html.j2` | Window banner and coverage table when `analysis.window` is set |
 | `config.py` | `snapshot_tolerance_s: int = 300` |
 | Docs | README section, `docs/JSON_OUTPUT.md`, CHANGELOG 1.1.0, version 1.1.0 |
+
+**Strict JSON.** The envelope is written with `allow_nan=False`; a NaN or infinite number fails with exit 1 and a stderr message naming its JSON path. Time values outside the supported range are usage errors (exit 2).
+
+### 4.4 Known limitations (not addressed in 1.1)
+
+- A `--baseline-window` far from the window makes one range query span both, so the step is derived from the whole span and the window is sampled more coarsely. Two separate range queries would be better.
+- `LOG_ERROR_RATE` is not compared baseline-vs-window by the regression detector in window mode (log signals exist only for the window).
+- `pod=~"<deployment>-.*"` also matches workloads whose names start with `<deployment>-`.
 
 ## 5. Testing
 

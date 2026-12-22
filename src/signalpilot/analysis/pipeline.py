@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
+from rich.markup import escape
+
 from signalpilot.analysis.options import AnalysisOptions
 from signalpilot.config import get_settings
 from signalpilot.models import Analysis
@@ -106,7 +108,7 @@ class AnalysisPipeline:
 
             Console().print(
                 f"[bold blue]⚡ SignalPilot[/bold blue] analyzing namespace "
-                f"[yellow]{namespace}[/yellow]..."
+                f"[yellow]{escape(namespace)}[/yellow]..."
             )
 
         self._emit(
@@ -135,7 +137,7 @@ class AnalysisPipeline:
             if not quiet:
                 from rich.console import Console
 
-                Console().print(f"[red]{msg}[/red]")
+                Console().print(f"[red]{escape(msg)}[/red]")
             raise RuntimeError(msg) from e
 
         try:
@@ -150,14 +152,14 @@ class AnalysisPipeline:
                     if not quiet:
                         from rich.console import Console
 
-                        Console().print(f"[red]{msg}[/red]")
+                        Console().print(f"[red]{escape(msg)}[/red]")
                     raise ValueError(msg) from exc
                 collection_errors.append(f"namespace check: {exc.reason}")
                 if not quiet:
                     from rich.console import Console
 
                     Console().print(
-                        f"[yellow]Warning: could not verify namespace '{namespace}': {exc.reason}[/yellow]"
+                        f"[yellow]Warning: could not verify namespace '{escape(namespace)}': {escape(str(exc.reason))}[/yellow]"
                     )
         except (ValueError, RuntimeError):
             raise
@@ -218,7 +220,7 @@ class AnalysisPipeline:
             if not quiet:
                 from rich.console import Console
 
-                Console().print(f"[red]{exc}[/red]")
+                Console().print(f"[red]{escape(str(exc))}[/red]")
             raise
 
         signals = list(collection.signals)
@@ -561,7 +563,7 @@ class AnalysisPipeline:
             if not quiet:
                 from rich.console import Console
 
-                Console().print(f"[green]Report written to {output}[/green]")
+                Console().print(f"[green]Report written to {escape(str(output))}[/green]")
 
         if degraded and not quiet:
             from rich.console import Console

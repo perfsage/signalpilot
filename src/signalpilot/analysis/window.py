@@ -15,7 +15,8 @@ MIN_STEP_S = 15
 MAX_POINTS_PER_SERIES = 600
 MIN_RATE_RANGE_S = 60
 _EPOCH_MS_THRESHOLD = 1_000_000_000_000
-_RELATIVE_RE = re.compile(r"^now(?:-(\d+)([smhd]))?$")
+_RELATIVE_RE = re.compile(r"^now(?:-([0-9]+)([smhd]))?$")
+_EPOCH_RE = re.compile(r"[0-9]+")
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -41,13 +42,22 @@ class TimeWindow:
 def parse_time(text: str, now: datetime) -> datetime:
     """Parse RFC 3339, epoch seconds/ms, ``now`` or ``now-<N><s|m|h|d>`` into UTC."""
     raw = text.strip()
+    try:
+        return _parse_time(raw, now)
+    except WindowError:
+        raise
+    except (ValueError, OverflowError, OSError) as exc:
+        raise WindowError(f"'{raw}' is outside the supported time range: {exc}") from exc
+
+
+def _parse_time(raw: str, now: datetime) -> datetime:
     relative = _RELATIVE_RE.match(raw)
     if relative:
         amount, unit = relative.groups()
         if amount is None:
             return now
         return now - timedelta(seconds=int(amount) * _UNIT_SECONDS[unit])
-    if raw.isdigit():
+    if _EPOCH_RE.fullmatch(raw):
         value = int(raw)
         seconds = value / 1000 if value >= _EPOCH_MS_THRESHOLD else float(value)
         return datetime.fromtimestamp(seconds, tz=timezone.utc)
@@ -80,7 +90,13 @@ def parse_window(text: str, now: datetime) -> TimeWindow:
 
 def default_baseline(window: TimeWindow) -> TimeWindow:
     """The same duration immediately before *window*."""
-    return TimeWindow(start=window.start - (window.end - window.start), end=window.start)
+    try:
+        start = window.start - (window.end - window.start)
+    except OverflowError as exc:
+        raise WindowError(
+            f"no default baseline fits before {window.start.isoformat()}: {exc}"
+        ) from exc
+    return TimeWindow(start=start, end=window.start)
 
 
 def validate_baseline(baseline: TimeWindow, window: TimeWindow) -> None:

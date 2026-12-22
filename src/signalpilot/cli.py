@@ -11,7 +11,6 @@ Commands:
 """
 from __future__ import annotations
 
-import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -20,6 +19,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -34,7 +34,7 @@ from signalpilot.analysis.window import (
 )
 from signalpilot.config import get_settings
 from signalpilot.models import Analysis, Severity
-from signalpilot.report.json_envelope import to_envelope
+from signalpilot.report.json_envelope import dumps_envelope, to_envelope
 
 app = typer.Typer(
     name="signalpilot",
@@ -87,12 +87,13 @@ def _window_options(
     now = datetime.now(timezone.utc)
     try:
         parsed = parse_window(window, now)
+        fallback = default_baseline(parsed) if baseline_window is None else None
     except WindowError as exc:
         raise typer.BadParameter(
             f"invalid value '{window}': {exc}", param_hint="--window"
         ) from exc
     if baseline_window is None:
-        return parsed, default_baseline(parsed)
+        return parsed, fallback
     try:
         baseline = parse_window(baseline_window, now)
         validate_baseline(baseline, parsed)
@@ -117,7 +118,7 @@ def _run_or_exit(
         if json_mode:
             err_console.print(str(exc), markup=False)
         elif show_errors:
-            console.print(f"[red]{exc}[/red]")
+            console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
 
 
@@ -132,15 +133,24 @@ def _run_batch_or_exit(
         if json_mode:
             err_console.print(str(exc), markup=False)
         elif not quiet:
-            console.print(f"[red]{exc}[/red]")
+            console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
     if output:
         from signalpilot.report.html import generate_html_report
 
         generate_html_report(analysis, output_path=output)
         if not quiet and not json_mode:
-            console.print(f"[green]Report written to {output}[/green]")
+            console.print(f"[green]Report written to {escape(str(output))}[/green]")
     return analysis
+
+
+def _echo_envelope(analysis: Analysis) -> None:
+    try:
+        body = dumps_envelope(to_envelope(analysis))
+    except ValueError as exc:
+        err_console.print(str(exc), markup=False, soft_wrap=True)
+        raise typer.Exit(1) from exc
+    typer.echo(body)
 
 
 def _deliver(
@@ -156,7 +166,7 @@ def _deliver(
     if json_out:
         json_out.write_text(analysis.model_dump_json(indent=2))
     if json_mode:
-        typer.echo(json.dumps(to_envelope(analysis)))
+        _echo_envelope(analysis)
     elif not quiet:
         _print_analysis(analysis)
     if slack and settings.slack_webhook_url:
@@ -268,7 +278,7 @@ def gate(
         sev_threshold = Severity(threshold)
     except ValueError:
         out.print(
-            f"[red]Invalid threshold '{threshold}'. Use: critical/high/medium/low/info[/red]"
+            f"[red]Invalid threshold '{escape(threshold)}'. Use: critical/high/medium/low/info[/red]"
         )
         raise typer.Exit(2)
 
@@ -296,8 +306,8 @@ def gate(
 
     passed = gate_check(analysis, sev_threshold) and not analysis.degraded
     if json_mode:
-        typer.echo(json.dumps(to_envelope(analysis)))
-    out.print(md_summary)
+        _echo_envelope(analysis)
+    out.print(md_summary, markup=False)
 
     if not passed:
         reason = "degraded collection" if analysis.degraded else f"{threshold.upper()}+ findings"
@@ -336,7 +346,7 @@ def watch(
     """Watch for changes and auto-analyze on new deploys."""
     from signalpilot.collectors.deploy import get_current_revision
 
-    console.print(f"[blue]Watching {namespace} every {interval}s...[/blue]")
+    console.print(f"[blue]Watching {escape(namespace)} every {interval}s...[/blue]")
     last_revision: Optional[str] = None
     consecutive_failures = 0
     options = AnalysisOptions(namespace=namespace, deployment=deployment)
@@ -356,7 +366,7 @@ def watch(
             rev = analysis.deploy_change.to_revision if analysis.deploy_change else current_rev
             if rev != last_revision:
                 last_revision = rev
-                console.print(f"\n[bold]New deploy detected[/bold] (revision {rev})")
+                console.print(f"\n[bold]New deploy detected[/bold] (revision {escape(str(rev))})")
                 _print_analysis(analysis)
                 if output_dir:
                     output_dir.mkdir(parents=True, exist_ok=True)
@@ -370,7 +380,7 @@ def watch(
             consecutive_failures += 1
         except Exception as e:
             consecutive_failures += 1
-            console.print(f"[yellow]Watch error ({consecutive_failures}): {e}[/yellow]")
+            console.print(f"[yellow]Watch error ({consecutive_failures}): {escape(str(e))}[/yellow]")
 
         if max_failures and consecutive_failures >= max_failures:
             console.print(f"[red]Exiting after {max_failures} consecutive failures[/red]")
@@ -406,7 +416,7 @@ def verify(
             console.print(Panel(comparison, title="Verification Result"))
         else:
             console.print(
-                f"[yellow]Baseline '{baseline_id}' not found. "
+                f"[yellow]Baseline '{escape(baseline_id)}' not found. "
                 f"Saving current as baseline.[/yellow]"
             )
     else:
@@ -422,16 +432,16 @@ def config_show() -> None:
 
     settings = get_settings()
     user = load_user_config(Path(settings.data_dir))
-    console.print(f"[bold]Data dir:[/bold] {settings.data_dir}")
-    console.print(f"[bold]Database:[/bold] {Path(settings.data_dir) / 'signalpilot.db'}")
-    console.print(f"[bold]Prometheus:[/bold] {settings.prometheus_url or '(auto-detect in cluster)'}")
-    console.print(f"[bold]Git repo default:[/bold] {user.default_git_repo or settings.git_repo or '(none)'}")
-    console.print(f"[bold]LLM provider:[/bold] {settings.llm_provider or '(template only)'}")
+    console.print(f"[bold]Data dir:[/bold] {escape(settings.data_dir)}")
+    console.print(f"[bold]Database:[/bold] {escape(str(Path(settings.data_dir) / 'signalpilot.db'))}")
+    console.print(f"[bold]Prometheus:[/bold] {escape(settings.prometheus_url or '(auto-detect in cluster)')}")
+    console.print(f"[bold]Git repo default:[/bold] {escape(user.default_git_repo or settings.git_repo or '(none)')}")
+    console.print(f"[bold]LLM provider:[/bold] {escape(settings.llm_provider or '(template only)')}")
     console.print(f"[bold]LLM key set:[/bold] {'yes' if settings.llm_api_key else 'no'}")
     if user.git_repos:
         console.print("[bold]Git repo map:[/bold]")
         for k, v in user.git_repos.items():
-            console.print(f"  {k} → {v}")
+            console.print(f"  {escape(k)} → {escape(v)}")
 
 
 @config_app.command("set")
@@ -456,13 +466,13 @@ def config_set(
     }
     field = mapping.get(key)
     if not field:
-        console.print(f"[red]Unknown key '{key}'. Valid: {', '.join(mapping)}[/red]")
+        console.print(f"[red]Unknown key '{escape(key)}'. Valid: {', '.join(mapping)}[/red]")
         raise typer.Exit(1)
 
     cfg = cfg.model_copy(update={field: value})
     save_user_config(data_dir, cfg)
     get_settings.cache_clear()
-    console.print(f"[green]Saved {key} to {data_dir / 'config.json'}[/green]")
+    console.print(f"[green]Saved {key} to {escape(str(data_dir / 'config.json'))}[/green]")
 
 
 def _print_analysis(analysis: Analysis) -> None:
@@ -482,7 +492,7 @@ def _print_analysis(analysis: Analysis) -> None:
         return
 
     table = Table(
-        title=f"SignalPilot Findings — {analysis.namespace}",
+        title=escape(f"SignalPilot Findings — {analysis.namespace}"),
         show_header=True,
         header_style="bold cyan",
     )
@@ -502,11 +512,11 @@ def _print_analysis(analysis: Analysis) -> None:
 
     for finding in analysis.findings:
         color = _SEV_COLOR.get(finding.severity, "white")
-        fix_text = finding.fixes[0].description[:40] if finding.fixes else ""
+        fix_text = escape(finding.fixes[0].description[:40]) if finding.fixes else ""
         table.add_row(
             Text(finding.severity.value.upper(), style=color),
-            finding.title[:55],
-            f"{finding.target.kind}/{finding.target.name}",
+            escape(finding.title[:55]),
+            escape(f"{finding.target.kind}/{finding.target.name}"),
             f"{finding.confidence:.0%}",
             fix_text,
         )
@@ -514,7 +524,7 @@ def _print_analysis(analysis: Analysis) -> None:
     console.print(table)
 
     if analysis.narrative:
-        console.print(Panel(analysis.narrative[:500], title="Summary"))
+        console.print(Panel(escape(analysis.narrative[:500]), title="Summary"))
 
     console.print(f"[dim]Analysis id: {analysis.id} (saved in .signalpilot/signalpilot.db)[/dim]")
 
@@ -545,7 +555,7 @@ def history(
         table.add_row(
             rec.id,
             rec.ts.strftime("%Y-%m-%d %H:%M"),
-            target,
+            escape(target),
             str(rec.finding_count),
             "✓" if rec.ai_polished else "—",
         )
@@ -562,15 +572,15 @@ def narrate(
     try:
         analysis = apply_ai_narrative(analysis_id)
     except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
     except RuntimeError as exc:
-        console.print(f"[yellow]{exc}[/yellow]")
+        console.print(f"[yellow]{escape(str(exc))}[/yellow]")
         raise typer.Exit(1) from exc
 
-    console.print(f"[green]AI narrative applied to {analysis_id}[/green]")
+    console.print(f"[green]AI narrative applied to {escape(analysis_id)}[/green]")
     if analysis.narrative:
-        console.print(Panel(analysis.narrative[:800], title="AI Narrative"))
+        console.print(Panel(escape(analysis.narrative[:800]), title="AI Narrative"))
 
 
 @app.command("size")
@@ -586,20 +596,20 @@ def size_cmd(
     try:
         report = scan_namespace_sizing(namespace)
     except Exception as exc:
-        console.print(f"[red]Sizing scan failed: {exc}[/red]")
+        console.print(f"[red]Sizing scan failed: {escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
 
     if report.warnings:
         for w in report.warnings:
-            console.print(f"[yellow]⚠ {w}[/yellow]")
+            console.print(f"[yellow]⚠ {escape(w)}[/yellow]")
 
     if not report.recommendations:
         if not report.metrics_available:
             console.print(
-                f"[yellow]Metrics-server unavailable — cannot scan usage for '{namespace}'[/yellow]"
+                f"[yellow]Metrics-server unavailable — cannot scan usage for '{escape(namespace)}'[/yellow]"
             )
         else:
-            console.print(f"[green]No sizing recommendations for '{namespace}'[/green]")
+            console.print(f"[green]No sizing recommendations for '{escape(namespace)}'[/green]")
         return
 
     table = Table(title=f"Cluster Sizing — {namespace}", show_header=True, header_style="bold cyan")
@@ -614,12 +624,12 @@ def size_cmd(
         mem = f"{rec.mem_request or '—'} → {rec.recommended_mem_request}"
         cpu = f"{rec.cpu_request or '—'} → {rec.recommended_cpu_request}"
         table.add_row(
-            rec.deployment,
-            rec.container,
+            escape(rec.deployment),
+            escape(rec.container),
             rec.urgency.value.upper(),
             mem,
             cpu,
-            rec.rationale[:60],
+            escape(rec.rationale[:60]),
         )
     console.print(table)
     console.print(
@@ -636,4 +646,4 @@ def size_cmd(
                           f"mem req/limit {rec.recommended_mem_request}/{rec.recommended_mem_limit}\n")
             lines.append(f"```bash\n{rec.kubectl_patch}\n```\n")
         output.write_text("\n".join(lines), encoding="utf-8")
-        console.print(f"[green]Report written to {output}[/green]")
+        console.print(f"[green]Report written to {escape(str(output))}[/green]")

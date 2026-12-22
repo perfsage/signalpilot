@@ -5,7 +5,7 @@
 | Exit code | Meaning |
 |---|---|
 | 0 | Analysis completed (and, for `gate`, the gate passed) |
-| 1 | Analysis failed, or the gate failed; reason on stderr |
+| 1 | Analysis failed, the gate failed, or the result held a NaN/infinite number; reason on stderr |
 | 2 | Invalid flags (for example an unparseable `--window`) |
 
 ## Envelope

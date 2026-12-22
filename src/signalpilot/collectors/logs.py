@@ -142,6 +142,11 @@ def _is_unexpected(exc: Exception) -> bool:
     return not (isinstance(exc, ApiException) and exc.status in _NO_LOGS_STATUSES)
 
 
+def _restart_count(pod: client.V1Pod, container_name: str) -> int:
+    statuses = getattr(getattr(pod, "status", None), "container_statuses", None) or []
+    return next((s.restart_count or 0 for s in statuses if s.name == container_name), 0)
+
+
 def _split_timestamped(
     lines: list[str], baseline: TimeWindow, window: TimeWindow
 ) -> tuple[list[str], list[str]]:
@@ -424,9 +429,32 @@ class LogsCollector(BaseCollector):
                     unreadable += 1
                     unexpected_failure = unexpected_failure or _is_unexpected(exc)
                     continue
-                lines = raw.splitlines()
-                truncated = truncated or len(lines) >= self._tail_lines
-                before, during = _split_timestamped(lines, baseline, window)
+                reads = [raw.splitlines()]
+                if _restart_count(pod, container.name) > 0:
+                    try:
+                        previous = _read_pod_log_safe(
+                            api,
+                            self._insecure_api,
+                            pod_name,
+                            namespace,
+                            container.name,
+                            self._tail_lines,
+                            previous=True,
+                            since_seconds=since_seconds,
+                            timestamps=True,
+                        )
+                    except Exception as exc:
+                        failures.append(f"{pod_name}/{container.name} (previous): {exc}")
+                        unexpected_failure = unexpected_failure or _is_unexpected(exc)
+                    else:
+                        reads.insert(0, previous.splitlines())
+                before: list[str] = []
+                during: list[str] = []
+                for lines in reads:
+                    truncated = truncated or len(lines) >= self._tail_lines
+                    earlier, later = _split_timestamped(lines, baseline, window)
+                    before.extend(earlier)
+                    during.extend(later)
                 if before:
                     baseline_parts.append(redact_secrets("\n".join(before)))
                 if during:

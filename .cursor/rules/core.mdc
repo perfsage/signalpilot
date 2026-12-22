@@ -19,7 +19,7 @@ globs:
 
 ## Python / testing
 - Python 3.12+, strict typing, `from __future__ import annotations`; pydantic `model_copy(update=...)`
-- Test env: strip ANSI in CLI assertions (typer forces colour on GitHub Actions); `ruff check src tests` had 23 pre-existing errors before 1.1 (add none)
+- Test env: strip ANSI in CLI assertions (typer forces colour on GitHub Actions); `ruff check src tests` must be clean (CI gate)
 - `Signal.type = "signal"`; collectors return `[]` when unavailable, except Prometheus query failures raise; `redact_secrets()` on all log text
 - Unit: fixtures in `tests/fixtures/k8s/` + `type="signal"`; e2e skips without cluster; use `freezegun`
 
@@ -50,11 +50,13 @@ globs:
 
 ## Prometheus collector
 - Reads `data.result`; transport, HTTP, `status != success`, non-JSON or missing result raise `PrometheusQueryError` (registry marks degraded)
-- Range mode when `since_ts` and `until_ts` are set: one signal per sample at sample time, NaN/Inf dropped; step `max(15, ceil(span/600))`, rate `max(4*step, 60)` s
-- Tests use real-shaped API payloads; error-rate and latency queries are namespace-scoped, not deployment-scoped
+- Configured URL: never fall back; failure goes to `registry.unavailable` (degraded)
+- Flat baseline: regression if delta > `regression_min_delta`; only increases are regressions
+- Range mode when `since_ts` and `until_ts` are set: one signal per sample (zeros kept) at sample time, NaN/Inf dropped; step `max(15, ceil(span/600))`, rate `max(4*step, 60)` s
+- Tests use real-shaped API payloads; all queries are deployment-scoped with `-d`; error ratio uses `or 0 * total`
 
 ## HTML report
-- `report.html.j2` is NOT autoescaped (`.j2` suffix): apply `| e` to untrusted values
+- Autoescape is on (`autoescape=True`); never add `|safe` to cluster-derived values. Rich output: wrap dynamic text in `rich.markup.escape`
 - `report.html.j2` + `html.py` filters; navy `#0D1F3C` / cream `#F4F1ED`; logo via `brand.logo_data_uri()` only
 
 ## Packaging

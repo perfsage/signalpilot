@@ -90,6 +90,28 @@ class AnalysisPipeline:
         quiet: bool,
         on_progress: Optional[ProgressCallback],
     ) -> Analysis:
+        analysis_id = options.analysis_id or uuid.uuid4().hex[:12]
+        recording = self.collect(options, quiet, on_progress)
+        if options.record_to is not None:
+            from signalpilot.analysis.recording import write_recording
+
+            write_recording(recording, options.record_to)
+            if not quiet:
+                from rich.console import Console
+
+                Console().print(
+                    f"[green]Recording written to {escape(str(options.record_to))}[/green]"
+                )
+
+        return self._analyse(options, recording, output, quiet, on_progress, analysis_id=analysis_id)
+
+    def collect(
+        self,
+        options: AnalysisOptions,
+        quiet: bool = True,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> Recording:
+        """Read the cluster for *options* without analysing; ``replay`` analyses the result."""
         from signalpilot.kubernetes.pod_selector import resolve_pod_selector
 
         settings = get_settings()
@@ -162,8 +184,6 @@ class AnalysisPipeline:
 
         pod_selector = resolve_pod_selector(namespace, deployment, settings=settings)
 
-        analysis_id = options.analysis_id or uuid.uuid4().hex[:12]
-
         def collector_progress(name: str, done: int, total: int) -> None:
             base = 10
             span = 35
@@ -180,7 +200,7 @@ class AnalysisPipeline:
             )
 
         if options.window is not None:
-            recording = self._collect_window(
+            return self._collect_window(
                 options,
                 on_progress,
                 settings=settings,
@@ -188,29 +208,15 @@ class AnalysisPipeline:
                 collector_progress=collector_progress,
                 collection_errors=collection_errors,
             )
-        else:
-            recording = self._collect_deploy(
-                options,
-                quiet,
-                on_progress,
-                settings=settings,
-                pod_selector=pod_selector,
-                collector_progress=collector_progress,
-                collection_errors=collection_errors,
-            )
-
-        if options.record_to is not None:
-            from signalpilot.analysis.recording import write_recording
-
-            write_recording(recording, options.record_to)
-            if not quiet:
-                from rich.console import Console
-
-                Console().print(
-                    f"[green]Recording written to {escape(str(options.record_to))}[/green]"
-                )
-
-        return self._analyse(options, recording, output, quiet, on_progress, analysis_id=analysis_id)
+        return self._collect_deploy(
+            options,
+            quiet,
+            on_progress,
+            settings=settings,
+            pod_selector=pod_selector,
+            collector_progress=collector_progress,
+            collection_errors=collection_errors,
+        )
 
     def replay(
         self,

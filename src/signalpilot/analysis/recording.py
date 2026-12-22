@@ -70,14 +70,15 @@ class Recording(BaseModel):
         return self.rca_signals if self.timeline_signals is None else self.timeline_signals
 
 
-def _check_suffix(path: Path) -> None:
+def check_recording_path(path: Path) -> None:
+    """Refuse a path that is not ``.json`` or ``.json.gz`` (checked before collecting)."""
     if not path.name.endswith(_SUFFIXES):
         raise RecordingError(f"Recording path {path} must end in .json or .json.gz")
 
 
 def write_recording(recording: Recording, path: Path) -> None:
     """Write *recording* to *path* (gzip for ``.json.gz``), readable by the owner only."""
-    _check_suffix(path)
+    check_recording_path(path)
     body = json.dumps(
         recording.model_dump(mode="json", by_alias=True, exclude_none=False),
         allow_nan=False,
@@ -97,7 +98,7 @@ def write_recording(recording: Recording, path: Path) -> None:
 
 def read_recording(path: Path) -> Recording:
     """Read a recording written by :func:`write_recording`."""
-    _check_suffix(path)
+    check_recording_path(path)
     try:
         raw = path.read_bytes()
         if path.name.endswith(".gz"):

@@ -260,6 +260,7 @@ class LogsCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         now = datetime.now(timezone.utc)
         signals: list[Signal] = []

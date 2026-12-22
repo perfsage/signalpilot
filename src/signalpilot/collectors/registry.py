@@ -50,6 +50,10 @@ class CollectorRegistry:
         """Add *collector* to the registry unconditionally."""
         self._collectors.append(collector)
 
+    def registered_names(self) -> list[str]:
+        """Names of registered collectors, without re-probing availability."""
+        return [c.name for c in self._collectors]
+
     def register_defaults(self, *, include_logs: bool = True) -> None:
         """Instantiate all built-in collectors and register available ones."""
         tail = self._settings.log_tail_lines if self._settings else 5000
@@ -85,16 +89,19 @@ class CollectorRegistry:
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         *,
+        until_ts: Optional[float] = None,
         require_core: bool = True,
         pod_selector: Optional[PodSelector] = None,
         on_collector_done: Optional[CollectorDoneCallback] = None,
+        exclude: frozenset[str] = frozenset(),
     ) -> CollectionResult:
-        """Run all registered collectors and return combined signals + health."""
+        """Run registered collectors (minus *exclude*) and return combined signals + health."""
         result = CollectionResult()
         selector = pod_selector or resolve_pod_selector(
             namespace, deployment, settings=self._settings
         )
-        total = len(self._collectors)
+        selected = [c for c in self._collectors if c.name not in exclude]
+        total = len(selected)
         done_count = 0
 
         def _run_collector(collector: BaseCollector) -> tuple[str, list[Signal] | None, str | None]:
@@ -104,6 +111,7 @@ class CollectorRegistry:
                     namespace=namespace,
                     deployment=deployment,
                     since_ts=since_ts,
+                    until_ts=until_ts,
                     pod_selector=selector,
                 )
                 return name, batch, None
@@ -114,7 +122,7 @@ class CollectorRegistry:
         workers = max(1, min(workers, total or 1))
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_run_collector, c): c for c in self._collectors}
+            futures = {pool.submit(_run_collector, c): c for c in selected}
             for future in as_completed(futures):
                 name, batch, err = future.result()
                 done_count += 1
@@ -131,7 +139,7 @@ class CollectorRegistry:
                     result.succeeded.append(name)
 
         if require_core:
-            core_registered = [c.name for c in self._collectors if c.name in _CORE_COLLECTORS]
+            core_registered = [c.name for c in selected if c.name in _CORE_COLLECTORS]
             core_succeeded = [n for n in result.succeeded if n in _CORE_COLLECTORS]
             core_failed = [n for n in result.failed if n in _CORE_COLLECTORS]
 

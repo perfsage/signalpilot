@@ -118,6 +118,7 @@ class MetricsServerCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         custom_api, core_api = self._get_apis()
         selector = pod_selector or resolve_pod_selector(

@@ -75,6 +75,7 @@ class KubeApiCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         api = self._get_api()
         selector = pod_selector or resolve_pod_selector(

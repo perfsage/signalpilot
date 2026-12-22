@@ -47,6 +47,7 @@ class EventsCollector(BaseCollector):
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
         pod_selector: Optional[PodSelector] = None,
+        until_ts: Optional[float] = None,
     ) -> list[Signal]:
         api = self._get_api()
         selector = pod_selector or resolve_pod_selector(
@@ -61,6 +62,7 @@ class EventsCollector(BaseCollector):
             if since_ts
             else now - timedelta(hours=1)
         )
+        upper = datetime.fromtimestamp(until_ts, tz=timezone.utc) if until_ts else None
 
         signals: list[Signal] = []
         for event in event_list.items:
@@ -82,6 +84,8 @@ class EventsCollector(BaseCollector):
             event_ts = _parse_ts(event_ts)
 
             if event_ts < cutoff:
+                continue
+            if upper is not None and event_ts > upper:
                 continue
 
             reason = getattr(event, "reason", "") or ""

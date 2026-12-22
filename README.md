@@ -123,6 +123,18 @@ Fail the pipeline when HIGH+ findings appear:
 signalpilot gate my-namespace --deployment my-app --junit-xml results.xml
 ```
 
+### Analyse a load-test window
+
+Point SignalPilot at the minutes your load test ran. It compares them with the same length of time just before, and tells you which sources could see that window:
+
+```bash
+signalpilot analyze shop -d checkout --window 2026-12-22T14:00:00Z..2026-12-22T14:30:00Z
+signalpilot analyze shop --window now-30m..now --format json        # machine-readable, for CI and tools
+signalpilot gate shop -d checkout --window now-30m..now --junit-xml sp.xml
+```
+
+Times can be RFC 3339 with an offset, epoch seconds or milliseconds, `now`, or `now-30m`. Windows that ended more than 5 minutes ago need Prometheus. The JSON contract is documented in [`docs/JSON_OUTPUT.md`](docs/JSON_OUTPUT.md).
+
 ### More commands you’ll actually use
 
 ```bash

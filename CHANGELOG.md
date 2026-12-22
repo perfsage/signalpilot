@@ -2,6 +2,28 @@
 
 All notable changes to PerfSage SignalPilot are documented here.
 
+## [1.1.0] - 2027-01
+
+### Added
+
+- **Window analysis.** `signalpilot analyze` and `signalpilot gate` accept `--window START..END`, `--baseline-window` and `--run-id`. Analyse a load test, an alert or an incident instead of only the latest deploy. Each analysis reports which sources could see the window (`source_coverage`).
+- **`--format json`.** A versioned envelope (`perfsage.signalpilot.analysis/1.0`) on stdout for CI and integrations; see `docs/JSON_OUTPUT.md`.
+- Shared analysis pipeline for the CLI and the web dashboard, with SQLite-backed persistent reports, settings and live progress.
+- `signalpilot size` sizing recommendations, and batch analysis of every deployment in a namespace (`--all-deployments`).
+- Standalone `kubectl-signalpilot` binaries and a krew manifest.
+
+### Fixed
+
+- **Prometheus signals were never collected.** The collector read `result` from the wrong level of the API response, so p95/p99 latency, error rate, CPU throttling and memory from Prometheus were always empty.
+- CPU throttle ratio now divides throttled CFS periods by all periods (1.0 divided throttled seconds by periods).
+- HTTP error rate is aggregated per pod, so the 5xx / total division returns data.
+
+### Changed
+
+- A Prometheus query failure now raises a clear error and marks the analysis as degraded instead of being ignored. `signalpilot gate` fails on degraded analyses, as it already did for other sources.
+
+[1.1.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.1.0
+
 ## [1.0.0] - 2026-06-17
 
 ### Added

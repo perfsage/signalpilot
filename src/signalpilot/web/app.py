@@ -31,6 +31,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from signalpilot import __version__
+
 logger = logging.getLogger(__name__)
 
 _NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{0,62}$")
@@ -872,7 +874,7 @@ async function loadRecent() {
 
 def create_app() -> FastAPI:
     """Construct and return the FastAPI application."""
-    web_app = FastAPI(title="SignalPilot Dashboard", version="1.0.0")
+    web_app = FastAPI(title="SignalPilot Dashboard", version=__version__)
 
     # ── Health ──────────────────────────────────────────────────────────────
 

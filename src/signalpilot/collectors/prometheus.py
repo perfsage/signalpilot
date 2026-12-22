@@ -6,19 +6,23 @@ then common cluster addresses (prometheus-operated:9090, prometheus:9090,
 kube-prometheus-stack-prometheus:9090, etc.).
 
 Collects:
-- HTTP request rate, error rate (request_total, if metric exists)
+- HTTP 5xx error ratio per pod (http_requests_total / requests_total, if present)
 - Latency p95/p99 (histogram_quantile)
-- CPU throttle ratio (container_cpu_cfs_throttled_seconds_total)
+- CPU throttle ratio (throttled CFS periods / all CFS periods)
 - Memory working set (container_memory_working_set_bytes)
-- Pod restart rate
+
+``collect`` runs instant queries by default. With ``since_ts`` and ``until_ts`` it
+runs range queries and returns one signal per sample point.
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
+from signalpilot.analysis.window import choose_step, rate_range_s
 from signalpilot.collectors.base import BaseCollector
 from signalpilot.config import get_settings
 from signalpilot.models import Severity, Signal, SignalKind, SignalSource, Target
@@ -30,6 +34,36 @@ COMMON_PROMETHEUS_URLS = [
     "http://kube-prometheus-stack-prometheus:9090",
     "http://monitoring-prometheus:9090",
 ]
+
+Point = tuple[dict[str, str], datetime, float]
+Fetch = Callable[[str], list[Point]]
+
+
+class PrometheusQueryError(RuntimeError):
+    """A Prometheus HTTP API call failed."""
+
+
+def _selector(namespace: str, deployment: Optional[str]) -> str:
+    selector = f'namespace="{namespace}"'
+    if deployment:
+        selector += f', pod=~"{deployment}-.*"'
+    return selector
+
+
+def _points(results: list[dict[str, Any]], *, ranged: bool) -> list[Point]:
+    """Flatten instant or range results into (labels, sample time, value), skipping NaN/Inf."""
+    points: list[Point] = []
+    for series in results:
+        metric = series.get("metric", {})
+        samples = series.get("values", []) if ranged else [series.get("value")]
+        for sample in samples:
+            if not sample:
+                continue
+            value = float(sample[1])
+            if math.isnan(value) or math.isinf(value):
+                continue
+            points.append((metric, datetime.fromtimestamp(float(sample[0]), tz=timezone.utc), value))
+    return points
 
 
 class PrometheusCollector(BaseCollector):
@@ -63,53 +97,99 @@ class PrometheusCollector(BaseCollector):
         namespace: str,
         deployment: Optional[str] = None,
         since_ts: Optional[float] = None,
+        until_ts: Optional[float] = None,
         **kwargs,
     ) -> list[Signal]:
         if not self._base_url and not self.is_available():
             return []
 
-        signals = []
-        signals.extend(self._collect_cpu_throttle(namespace, deployment))
-        signals.extend(self._collect_mem_working_set(namespace, deployment))
-        signals.extend(self._collect_error_rate(namespace, deployment))
-        signals.extend(self._collect_latency(namespace, deployment))
+        if since_ts is not None and until_ts is not None:
+            range_start, range_end = since_ts, until_ts
+            step_s = choose_step(
+                datetime.fromtimestamp(range_start, tz=timezone.utc),
+                datetime.fromtimestamp(range_end, tz=timezone.utc),
+            )
+            rate_range = f"{rate_range_s(step_s)}s"
+
+            def fetch(promql: str) -> list[Point]:
+                return _points(self.query_range(promql, range_start, range_end, step_s), ranged=True)
+        else:
+            rate_range = "5m"
+
+            def fetch(promql: str) -> list[Point]:
+                return _points(self.query(promql), ranged=False)
+
+        signals: list[Signal] = []
+        signals.extend(self._collect_cpu_throttle(namespace, deployment, fetch, rate_range))
+        signals.extend(self._collect_mem_working_set(namespace, deployment, fetch))
+        signals.extend(self._collect_error_rate(namespace, fetch, rate_range))
+        signals.extend(self._collect_latency(namespace, fetch, rate_range))
         return signals
 
-    def query(self, promql: str) -> list[dict]:
-        """Execute a PromQL instant query. Returns list of result dicts."""
-        try:
-            r = httpx.get(
-                f"{self._base_url}/api/v1/query",
-                params={"query": promql},
-                timeout=self._settings.prometheus_timeout_s,
-            )
-            r.raise_for_status()
-            data = r.json()
-            return data.get("result", [])
-        except Exception:
-            return []
+    def query(self, promql: str) -> list[dict[str, Any]]:
+        """Execute a PromQL instant query and return ``data.result``."""
+        return self._get("/api/v1/query", {"query": promql})
 
-    def _collect_cpu_throttle(self, namespace: str, deployment: Optional[str]) -> list[Signal]:
-        ns_filter = f'namespace="{namespace}"'
-        if deployment:
-            ns_filter += f', pod=~"{deployment}-.*"'
-
-        results = self.query(
-            f'rate(container_cpu_cfs_throttled_seconds_total{{{ns_filter}}}[5m]) / '
-            f'rate(container_cpu_cfs_periods_total{{{ns_filter}}}[5m])'
+    def query_range(
+        self, promql: str, start_ts: float, end_ts: float, step_s: int
+    ) -> list[dict[str, Any]]:
+        """Execute a PromQL range query and return ``data.result``."""
+        return self._get(
+            "/api/v1/query_range",
+            {"query": promql, "start": f"{start_ts:.3f}", "end": f"{end_ts:.3f}", "step": f"{step_s}s"},
         )
 
-        signals = []
-        now = datetime.now(timezone.utc)
-        for r in results:
-            metric = r.get("metric", {})
-            value = float(r.get("value", [0, "0"])[1])
+    def _get(self, path: str, params: dict[str, str]) -> list[dict[str, Any]]:
+        url = f"{self._base_url}{path}"
+        promql = params["query"]
+        try:
+            response = httpx.get(url, params=params, timeout=self._settings.prometheus_timeout_s)
+        except httpx.HTTPError as exc:
+            raise PrometheusQueryError(
+                f"Prometheus request failed: url={url} query={promql!r} error={exc}"
+            ) from exc
+        if response.status_code != 200:
+            raise PrometheusQueryError(
+                f"Prometheus returned HTTP {response.status_code}: url={url} query={promql!r} "
+                f"body={response.text[:200]!r}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise PrometheusQueryError(
+                f"Prometheus returned a non-JSON body: url={url} query={promql!r} "
+                f"body={response.text[:200]!r}"
+            ) from exc
+        if payload.get("status") != "success":
+            raise PrometheusQueryError(
+                f"Prometheus query failed: url={url} query={promql!r} "
+                f"errorType={payload.get('errorType')} error={payload.get('error')}"
+            )
+        data = payload.get("data")
+        if not isinstance(data, dict) or "result" not in data:
+            raise PrometheusQueryError(
+                f"Prometheus response has no data.result: url={url} query={promql!r}"
+            )
+        result: list[dict[str, Any]] = data["result"]
+        return result
+
+    def _collect_cpu_throttle(
+        self, namespace: str, deployment: Optional[str], fetch: Fetch, rate_range: str
+    ) -> list[Signal]:
+        selector = _selector(namespace, deployment)
+        promql = (
+            f"rate(container_cpu_cfs_throttled_periods_total{{{selector}}}[{rate_range}]) / "
+            f"rate(container_cpu_cfs_periods_total{{{selector}}}[{rate_range}])"
+        )
+        signals: list[Signal] = []
+        for metric, ts, value in fetch(promql):
             if value < 0.01:
                 continue
             severity = Severity.HIGH if value > 0.3 else Severity.MEDIUM if value > 0.1 else Severity.INFO
             signals.append(Signal(
-                type="signal", ts=now,
-                source=SignalSource.PROMETHEUS, kind=SignalKind.CPU_THROTTLED,
+                ts=ts,
+                source=SignalSource.PROMETHEUS,
+                kind=SignalKind.CPU_THROTTLED,
                 severity=severity,
                 target=Target(
                     kind="Pod", namespace=namespace,
@@ -121,22 +201,18 @@ class PrometheusCollector(BaseCollector):
             ))
         return signals
 
-    def _collect_mem_working_set(self, namespace: str, deployment: Optional[str]) -> list[Signal]:
-        ns_filter = f'namespace="{namespace}"'
-        if deployment:
-            ns_filter += f', pod=~"{deployment}-.*"'
-
-        results = self.query(f'container_memory_working_set_bytes{{{ns_filter}}}')
-        signals = []
-        now = datetime.now(timezone.utc)
-        for r in results:
-            metric = r.get("metric", {})
+    def _collect_mem_working_set(
+        self, namespace: str, deployment: Optional[str], fetch: Fetch
+    ) -> list[Signal]:
+        selector = _selector(namespace, deployment)
+        signals: list[Signal] = []
+        for metric, ts, value in fetch(f"container_memory_working_set_bytes{{{selector}}}"):
             if not metric.get("container"):
                 continue
-            value = float(r.get("value", [0, "0"])[1])
             signals.append(Signal(
-                type="signal", ts=now,
-                source=SignalSource.PROMETHEUS, kind=SignalKind.MEM_WORKING_SET,
+                ts=ts,
+                source=SignalSource.PROMETHEUS,
+                kind=SignalKind.MEM_WORKING_SET,
                 severity=Severity.INFO,
                 target=Target(
                     kind="Pod", namespace=namespace,
@@ -148,30 +224,28 @@ class PrometheusCollector(BaseCollector):
             ))
         return signals
 
-    def _collect_error_rate(self, namespace: str, deployment: Optional[str]) -> list[Signal]:
-        """Collect HTTP error rate if application metrics exist."""
-        ns_filter = f'namespace="{namespace}"'
+    def _collect_error_rate(self, namespace: str, fetch: Fetch, rate_range: str) -> list[Signal]:
+        """HTTP 5xx ratio per pod, if application request counters exist."""
+        selector = f'namespace="{namespace}"'
         queries = [
-            f'rate(http_requests_total{{status=~"5..",{ns_filter}}}[5m]) / rate(http_requests_total{{{ns_filter}}}[5m])',
-            f'rate(requests_total{{status=~"5..",{ns_filter}}}[5m]) / rate(requests_total{{{ns_filter}}}[5m])',
+            f'sum by (pod) (rate({metric}{{status=~"5..",{selector}}}[{rate_range}])) / '
+            f"sum by (pod) (rate({metric}{{{selector}}}[{rate_range}]))"
+            for metric in ("http_requests_total", "requests_total")
         ]
-        signals = []
-        now = datetime.now(timezone.utc)
-        for q in queries:
-            results = self.query(q)
-            for r in results:
-                metric = r.get("metric", {})
-                value = float(r.get("value", [0, "0"])[1])
+        signals: list[Signal] = []
+        for promql in queries:
+            for metric, ts, value in fetch(promql):
                 if value < 0.01:
                     continue
                 severity = Severity.CRITICAL if value > 0.5 else Severity.HIGH if value > 0.1 else Severity.MEDIUM
                 signals.append(Signal(
-                    type="signal", ts=now,
-                    source=SignalSource.PROMETHEUS, kind=SignalKind.ERROR_RATE,
+                    ts=ts,
+                    source=SignalSource.PROMETHEUS,
+                    kind=SignalKind.ERROR_RATE,
                     severity=severity,
                     target=Target(
                         kind="Deployment", namespace=namespace,
-                        name=metric.get("deployment") or metric.get("pod", "").rsplit("-", 2)[0] or "unknown",
+                        name=metric.get("pod", "").rsplit("-", 2)[0] or "unknown",
                     ),
                     value=value,
                     message=f"HTTP error rate: {value:.1%}",
@@ -180,36 +254,32 @@ class PrometheusCollector(BaseCollector):
                 break
         return signals
 
-    def _collect_latency(self, namespace: str, deployment: Optional[str]) -> list[Signal]:
-        """Collect p95/p99 latency if histogram metrics exist."""
-        ns_filter = f'namespace="{namespace}"'
-        signals = []
-        now = datetime.now(timezone.utc)
-
-        for quantile, kind in [("0.95", SignalKind.LATENCY_P95), ("0.99", SignalKind.LATENCY_P99)]:
-            queries = [
-                f'histogram_quantile({quantile}, rate(http_request_duration_seconds_bucket{{{ns_filter}}}[5m]))',
-                f'histogram_quantile({quantile}, rate(request_duration_seconds_bucket{{{ns_filter}}}[5m]))',
-            ]
-            for q in queries:
-                results = self.query(q)
-                for r in results:
-                    metric = r.get("metric", {})
-                    value = float(r.get("value", [0, "0"])[1])
+    def _collect_latency(self, namespace: str, fetch: Fetch, rate_range: str) -> list[Signal]:
+        """p95/p99 latency from request duration histograms, if they exist."""
+        selector = f'namespace="{namespace}"'
+        signals: list[Signal] = []
+        for quantile, kind in (("0.95", SignalKind.LATENCY_P95), ("0.99", SignalKind.LATENCY_P99)):
+            label = "95" if quantile == "0.95" else "99"
+            for bucket in ("http_request_duration_seconds_bucket", "request_duration_seconds_bucket"):
+                promql = f"histogram_quantile({quantile}, rate({bucket}{{{selector}}}[{rate_range}]))"
+                found: list[Signal] = []
+                for metric, ts, value in fetch(promql):
                     if value <= 0:
                         continue
                     severity = Severity.HIGH if value > 1.0 else Severity.MEDIUM if value > 0.5 else Severity.INFO
-                    signals.append(Signal(
-                        type="signal", ts=now,
-                        source=SignalSource.PROMETHEUS, kind=kind,
+                    found.append(Signal(
+                        ts=ts,
+                        source=SignalSource.PROMETHEUS,
+                        kind=kind,
                         severity=severity,
                         target=Target(
                             kind="Deployment", namespace=namespace,
                             name=metric.get("deployment") or "unknown",
                         ),
                         value=value,
-                        message=f"Latency p{'95' if quantile == '0.95' else '99'}: {value*1000:.0f}ms",
+                        message=f"Latency p{label}: {value * 1000:.0f}ms",
                     ))
-                if signals:
+                if found:
+                    signals.extend(found)
                     break
         return signals

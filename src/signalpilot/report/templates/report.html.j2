@@ -222,6 +222,10 @@ body {
   margin-top: .35rem;
 }
 
+/* ── WINDOW COVERAGE ───────────────────────────────────────────────────── */
+.coverage-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .5rem; }
+.coverage-table th, .coverage-table td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--border); }
+
 /* ── NARRATIVE ──────────────────────────────────────────────────────────── */
 .narrative-card {
   background: var(--surface);
@@ -848,6 +852,23 @@ body {
       <div class="kpi-label">Data Sources</div>
     </div>
   </div>
+
+  {% if analysis.window %}
+  <div class="section-heading" id="window">🕒 Analysis Window</div>
+  <div class="summary-panel">
+    <div class="summary-panel-header">
+      {{ analysis.window.start.strftime('%Y-%m-%d %H:%M:%S') }} → {{ analysis.window.end.strftime('%Y-%m-%d %H:%M:%S') }} UTC
+      · baseline {{ analysis.window.baseline_start.strftime('%H:%M:%S') }} → {{ analysis.window.baseline_end.strftime('%H:%M:%S') }}
+      · step {{ analysis.window.step_s }}s{% if analysis.run_id %} · run {{ analysis.run_id | e }}{% endif %}
+    </div>
+    <table class="coverage-table">
+      <tr><th>Source</th><th>Coverage</th><th>Detail</th></tr>
+      {% for c in analysis.source_coverage %}
+      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail | e }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
 
   {# Executive summary — structured, scannable (not a wall of text) #}
   <div class="section-heading" id="summary">📋 Executive Summary</div>

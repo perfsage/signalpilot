@@ -6,11 +6,12 @@ Re-record with ``scripts/record_golden_fixtures.py`` against a cluster running d
 from __future__ import annotations
 
 import json
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
-from freezegun import freeze_time
 
 from signalpilot.analysis.pipeline import AnalysisPipeline
 from signalpilot.analysis.recording import read_recording
@@ -71,8 +72,32 @@ def test_replay_matches_the_live_analysis(name: str) -> None:
     _assert_parity(name, _replayed(name))
 
 
+def _freeze_signalpilot_now(monkeypatch: pytest.MonkeyPatch, frozen: datetime) -> None:
+    """Move SignalPilot's clock without replacing datetime itself.
+
+    freeze_time swaps in FakeDatetime. Pydantic 2.14 then cannot rebuild
+    Kubernetes models, and a failed freeze_time.__enter__ leaves time.monotonic
+    frozen so later asyncio waits never finish. datetime.now cannot be patched
+    on the immutable datetime type, so patch the datetime name in SignalPilot
+    modules instead.
+    """
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: timezone | None = None) -> datetime:
+            return frozen.astimezone(tz) if tz is not None else frozen.replace(tzinfo=None)
+
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("signalpilot"):
+            continue
+        if getattr(module, "datetime", None) is datetime:
+            monkeypatch.setattr(module, "datetime", FrozenDateTime)
+
+
 @pytest.mark.parametrize("name", sorted(EXPECTED["findings"]))
-def test_replay_does_not_depend_on_the_current_time(name: str) -> None:
-    with freeze_time("2031-06-01T00:00:00Z"):
-        replayed = _replayed(name)
-    _assert_parity(name, replayed)
+def test_replay_does_not_depend_on_the_current_time(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _replayed(name)  # Load lazy replay imports so their datetime bindings can be patched.
+    _freeze_signalpilot_now(monkeypatch, datetime(2031, 6, 1, tzinfo=timezone.utc))
+    _assert_parity(name, _replayed(name))

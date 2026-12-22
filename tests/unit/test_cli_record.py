@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,11 @@ from signalpilot.models import Analysis, Severity, Signal, SignalKind, SignalSou
 
 runner = CliRunner()
 T0 = datetime(2026, 12, 22, 14, tzinfo=timezone.utc)
+
+
+def _collapsed(output: str) -> str:
+    """Ignore ANSI colour and Rich wrapping. Typer forces colour on GitHub Actions."""
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", output).split())
 
 
 @pytest.fixture(autouse=True)
@@ -57,12 +63,12 @@ class TestRecordOption:
         with patch("signalpilot.analysis.pipeline.AnalysisPipeline.run", side_effect=AssertionError("ran")):
             result = runner.invoke(app, ["analyze", "shop", "--record", str(tmp_path / "r.txt")])
         assert result.exit_code == 2
-        assert ".json or .json.gz" in result.output
+        assert ".json or .json.gz" in _collapsed(result.output)
 
     def test_all_deployments_cannot_be_recorded(self, tmp_path: Path) -> None:
         result = runner.invoke(app, ["analyze", "shop", "-a", "--record", str(tmp_path / "r.json")])
         assert result.exit_code == 2
-        assert "--all-deployments" in result.output
+        assert "--all-deployments" in _collapsed(result.output)
 
 
 class TestReplayCommand:
@@ -72,7 +78,7 @@ class TestReplayCommand:
         result = runner.invoke(app, ["replay", str(path)])
         assert result.exit_code == 0, result.output
         assert "OOM" in result.output
-        assert "replayed, not saved" in result.output
+        assert "replayed, not saved" in _collapsed(result.output)
 
     def test_replay_json_envelope_and_html(self, tmp_path: Path) -> None:
         path = tmp_path / "r.json.gz"
@@ -88,4 +94,4 @@ class TestReplayCommand:
     def test_unreadable_recording_is_explained(self, tmp_path: Path) -> None:
         result = runner.invoke(app, ["replay", str(tmp_path / "missing.json")])
         assert result.exit_code == 1
-        assert "cannot be read" in result.output
+        assert "cannot be read" in _collapsed(result.output)

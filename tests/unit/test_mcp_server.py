@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
+import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,10 +33,31 @@ from signalpilot.models import (  # noqa: E402
 
 TOOLS = {"issues", "get_changes", "timeline", "investigate", "get_evidence", "compare_windows"}
 WINDOW = "2026-12-22T14:00:00Z..2026-12-22T15:00:00Z"
+MCP_CLIENT_TIMEOUT_S = 20.0
 
 
 def T(h: int, m: int = 0) -> datetime:
     return datetime(2026, 12, 22, h, m, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _mcp_wall_timeout() -> None:
+    # asyncio.timeout uses time.monotonic. freeze_time can leave that clock
+    # frozen, so a hung MCP client would wait forever. SIGALRM is wall time.
+    if not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _on_alarm(_signum: int, _frame: object) -> None:
+        raise TimeoutError(f"MCP test exceeded {MCP_CLIENT_TIMEOUT_S:.0f}s wall clock")
+
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, MCP_CLIENT_TIMEOUT_S)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _recording() -> Recording:
@@ -79,8 +103,9 @@ def _payload(result) -> dict:
 
 
 async def test_tools_are_listed_read_only(replay_dir: Path) -> None:
-    async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
-        listed = await client.list_tools()
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
+            listed = await client.list_tools()
     assert {t.name for t in listed.tools} == TOOLS
     for tool in listed.tools:
         assert tool.annotations is not None and tool.annotations.read_only_hint is True, tool.name
@@ -89,16 +114,17 @@ async def test_tools_are_listed_read_only(replay_dir: Path) -> None:
 
 
 async def test_issue_flow_in_process(replay_dir: Path) -> None:
-    async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
-        issues = _payload(await client.call_tool("issues", {"namespace": "shop", "deployment": "api"}))
-        oom = next(i for i in issues["issues"] if i["rule_id"] == "oom_killed")
-        detail = _payload(await client.call_tool(
-            "investigate", {"analysis_id": issues["analysis_id"], "issue_id": oom["issue_id"]}
-        ))
-        evidence = _payload(await client.call_tool(
-            "get_evidence", {"analysis_id": issues["analysis_id"], "issue_id": oom["issue_id"]}
-        ))
-        timeline = _payload(await client.call_tool("timeline", {"namespace": "shop", "window": WINDOW}))
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
+            issues = _payload(await client.call_tool("issues", {"namespace": "shop", "deployment": "api"}))
+            oom = next(i for i in issues["issues"] if i["rule_id"] == "oom_killed")
+            detail = _payload(await client.call_tool(
+                "investigate", {"analysis_id": issues["analysis_id"], "issue_id": oom["issue_id"]}
+            ))
+            evidence = _payload(await client.call_tool(
+                "get_evidence", {"analysis_id": issues["analysis_id"], "issue_id": oom["issue_id"]}
+            ))
+            timeline = _payload(await client.call_tool("timeline", {"namespace": "shop", "window": WINDOW}))
     assert detail["issue"]["severity"] == "critical"
     assert evidence["evidence"][0]["kind"] == "oom_killed"
     text = json.dumps(timeline)
@@ -107,10 +133,11 @@ async def test_issue_flow_in_process(replay_dir: Path) -> None:
 
 
 async def test_input_errors_reach_the_agent(replay_dir: Path) -> None:
-    async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
-        bad = await client.call_tool("issues", {"namespace": "Not A Namespace"})
-        unknown = await client.call_tool("get_evidence", {"analysis_id": "nope", "issue_id": "x"})
-        too_many = await client.call_tool("timeline", {"namespace": "shop", "limit": 10_000})
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(build_server(Investigator(ReplaySource(replay_dir)))) as client:
+            bad = await client.call_tool("issues", {"namespace": "Not A Namespace"})
+            unknown = await client.call_tool("get_evidence", {"analysis_id": "nope", "issue_id": "x"})
+            too_many = await client.call_tool("timeline", {"namespace": "shop", "limit": 10_000})
     assert bad.is_error and "is not a Kubernetes namespace name" in bad.content[0].text
     assert unknown.is_error and "analysis 'nope'" in unknown.content[0].text
     assert too_many.is_error
@@ -128,12 +155,13 @@ async def test_over_stdio_with_the_real_command(replay_dir: Path, tmp_path: Path
         env=env,
         cwd=str(Path(__file__).resolve().parents[2]),
     )
-    async with Client(params) as client:
-        listed = await client.list_tools()
-        issues = _payload(await client.call_tool("issues", {"namespace": "shop", "window": WINDOW}))
-        compare = await client.call_tool("compare_windows", {
-            "namespace": "shop", "window_a": "2026-12-22T12:00:00Z..2026-12-22T13:00:00Z", "window_b": WINDOW,
-        })
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(params) as client:
+            listed = await client.list_tools()
+            issues = _payload(await client.call_tool("issues", {"namespace": "shop", "window": WINDOW}))
+            compare = await client.call_tool("compare_windows", {
+                "namespace": "shop", "window_a": "2026-12-22T12:00:00Z..2026-12-22T13:00:00Z", "window_b": WINDOW,
+            })
     assert {t.name for t in listed.tools} == TOOLS
     assert issues["source"] == "replay"
     assert "oom_killed" in {i["rule_id"] for i in issues["issues"]}
@@ -147,8 +175,9 @@ async def test_pipeline_errors_are_reported_without_a_traceback(
         def collect(self, *args: object) -> None:
             raise ValueError("Namespace 'gone' does not exist in the cluster.")
 
-    async with Client(build_server(Investigator(Broken(replay_dir)))) as client:
-        result = await client.call_tool("issues", {"namespace": "gone"})
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(build_server(Investigator(Broken(replay_dir)))) as client:
+            result = await client.call_tool("issues", {"namespace": "gone"})
     assert result.is_error
     assert "issues: Namespace 'gone' does not exist in the cluster." in result.content[0].text
     assert not any(r.exc_info for r in caplog.records)
@@ -156,10 +185,11 @@ async def test_pipeline_errors_are_reported_without_a_traceback(
 
 async def test_the_golden_fixtures_directory_can_be_replayed() -> None:
     fixtures = Path(__file__).resolve().parents[1] / "fixtures" / "recordings"
-    async with Client(build_server(Investigator(ReplaySource(fixtures)))) as client:
-        out = _payload(await client.call_tool(
-            "issues", {"namespace": "signalpilot-test", "deployment": "sp-test-oom"}
-        ))
+    async with asyncio.timeout(MCP_CLIENT_TIMEOUT_S):
+        async with Client(build_server(Investigator(ReplaySource(fixtures)))) as client:
+            out = _payload(await client.call_tool(
+                "issues", {"namespace": "signalpilot-test", "deployment": "sp-test-oom"}
+            ))
     assert "oom_killed" in {i["rule_id"] for i in out["issues"]}
 
 
@@ -188,4 +218,5 @@ def test_cli_explains_a_bad_replay_directory(tmp_path: Path) -> None:
 
     result = CliRunner().invoke(app, ["mcp", "--replay", str(tmp_path / "missing")])
     assert result.exit_code == 2
-    assert "does not exist" in result.output
+    collapsed = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+    assert "does not exist" in collapsed

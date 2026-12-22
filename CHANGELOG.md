@@ -2,6 +2,26 @@
 
 All notable changes to PerfSage SignalPilot are documented here.
 
+## [1.2.0] - Unreleased
+
+### Added
+
+- **`signalpilot mcp`**, a read-only MCP server on stdio (install the `mcp` extra) with the tools `issues`, `investigate` (a window or one issue), `get_evidence`, `get_changes`, `timeline` and `compare_windows`. Output is bounded JSON with secrets redacted, control characters removed and cluster text marked as untrusted data. `--replay DIR` answers from recordings.
+- **Load-test mode** (perfsage-spec protocols, section 3): `POST /api/loadtest/runs` with a Run Context v1, `POST /api/loadtest/runs/{run_id}/end` and `GET /api/loadtest/runs/{run_id}`. While a run is active the namespace is sampled every `loadtest_sample_interval_s` (10 s), and the analysis of the run keeps the peaks, pod states, events and logs of pods replaced during the test.
+- **Record and replay.** `analyze --record FILE.json[.gz]` saves the collector output; `signalpilot replay FILE` analyses it again offline.
+- Golden recordings of every scenario in `deploy/samples`, recorded on k3s, with a test that replay gives the same rule, target and severity as the live analysis (and the same confidence within 0.05).
+- `signalpilot ui`, the name used by the PerfSage protocols, as an alias of `serve`.
+
+### Security
+
+- The web server answers only to the host names in `web_allowed_hosts` (`127.0.0.1`, `localhost`, `::1` by default; add more with `--allow-host`), which stops DNS rebinding, and refuses requests whose `Origin` is another site. Earlier versions had neither check. If you reach the dashboard through another name, start it with `--allow-host <name>`.
+
+### Changed
+
+- The analysis pipeline is split into collection and analysis, so live analysis, replay, the MCP server and load-test mode share the same steps.
+
+[1.2.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.2.0
+
 ## [1.1.0] - 2027-01
 
 ### Added

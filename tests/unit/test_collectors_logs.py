@@ -87,6 +87,12 @@ class TestRedactSecrets:
             ('token \\"abcdefghijk\\"', "abcdefghijk"),
             ('password  "doublespace1"', "doublespace1"),
             ('token\t"tabbed123456"', "tabbed123456"),
+            ('token "abcdefgh123" not found', "abcdefgh123"),
+            ('password="realpass" not found', "realpass"),
+            ('secret: "s3cr3tvalue1" not found', "s3cr3tvalue1"),
+            ('password "Hunter2Pass" not found', "Hunter2Pass"),
+            ('api_key "sk-abc" not found', "sk-abc"),
+            ('Secret "Hunter2Pass" not found', "Hunter2Pass"),
         ],
     )
     def test_quoted_and_punctuated_values_are_redacted(self, raw: str, leak: str):

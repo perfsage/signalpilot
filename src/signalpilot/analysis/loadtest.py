@@ -205,7 +205,8 @@ class SampleAccumulator:
                 failures.append(f"sampled logs reached the {self._max_log_bytes}-byte limit")
             if self._dropped_signals:
                 failures.append(f"sampled signals reached the {MAX_SAMPLED_SIGNALS}-signal limit")
-            if self._history_full:
+            if self._history_full and cutoff is not None and self._reads and max(self._reads) > cutoff:
+                # Only an earlier end needs the readings that were replaced.
                 failures.append(
                     f"sample history limit ({MAX_SAMPLE_HISTORY} readings) reached; "
                     "readings near an earlier end are approximate"

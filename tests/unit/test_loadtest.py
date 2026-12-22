@@ -213,8 +213,7 @@ class TestAccumulator:
         assert any(s.kind == SignalKind.OOM_KILLED and s.target.name == "api-new" for s in evidence.signals)
         peaks = {s.target.name: s.value for s in evidence.signals if s.kind == SignalKind.MEM_USAGE}
         assert peaks == {f"api-{n}": 199.0 for n in range(10)}
-        assert not any("signal limit" in f for f in evidence.failures)
-        assert any("sample history limit" in f for f in evidence.failures)
+        assert not any("limit" in f for f in evidence.failures)
 
     def test_spent_history_keeps_the_first_reading_and_says_so(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from signalpilot.analysis import loadtest
@@ -229,6 +228,7 @@ class TestAccumulator:
         assert [(s.kind, s.value) for s in cut.signals] == [(SignalKind.RESTART, 3.0)]
         assert [(s.kind, s.value) for s in acc.evidence().signals] == [(SignalKind.RESTART, 9.0)]
         assert any("sample history limit" in f for f in cut.failures)
+        assert not any("sample history limit" in f for f in acc.evidence().failures), "no earlier end"
 
     def test_sampling_covers_the_window_only_if_it_began_before_the_end(self) -> None:
         empty = SampledEvidence(signals=[], logs={}, samples=0, interval_s=10, failures=[])

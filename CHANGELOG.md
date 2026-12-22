@@ -20,7 +20,8 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 ### Security
 
-- The HTML report (also served by the dashboard) now escapes all values. In 1.0, resource names, log templates, event messages and explanations were inserted as raw HTML. Reports saved by earlier versions are not rewritten.
+- The HTML report (also served by the dashboard) now escapes all values. In 1.0, resource names, log templates, event messages and explanations were inserted as raw HTML. The dashboard now re-renders a saved report from its stored analysis instead of serving the saved HTML, so reports saved by earlier versions are escaped too (the "generated" time shown is the render time). HTML files already on disk are not rewritten.
+- Dashboard scripts build the page with text nodes, so error messages, warnings and resource names are never parsed as HTML.
 
 ### Changed
 

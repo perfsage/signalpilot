@@ -56,7 +56,7 @@ globs:
 - Tests use real-shaped API payloads; all queries are deployment-scoped with `-d`; error ratio uses `or 0 * total`
 
 ## HTML report
-- Autoescape is on (`autoescape=True`); never add `|safe` to cluster-derived values. Rich output: wrap dynamic text in `rich.markup.escape`
+- Autoescape is on (`autoescape=True`); never add `|safe` to cluster-derived values. Dashboard JS: no `innerHTML`; serve stored reports only by re-rendering JSON. Rich output: wrap dynamic text in `rich.markup.escape`
 - `report.html.j2` + `html.py` filters; navy `#0D1F3C` / cream `#F4F1ED`; logo via `brand.logo_data_uri()` only
 
 ## Packaging

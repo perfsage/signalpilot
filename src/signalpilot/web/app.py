@@ -49,7 +49,7 @@ def _format_analysis_error(exc: BaseException) -> str:
         return "Analysis failed — check server logs and cluster connectivity."
     return msg or type(exc).__name__
 
-# Read-through LRU cache for HTML reports (disk is source of truth)
+# LRU cache of reports rendered by this process (the stored analysis JSON is the source of truth)
 _report_cache: OrderedDict[str, str] = OrderedDict()
 _REPORT_CACHE_MAX = 50
 _analysis_semaphore: Optional[threading.Semaphore] = None
@@ -72,14 +72,18 @@ def _cache_report(analysis_id: str, html: str) -> None:
 
 
 def _load_report_html(analysis_id: str) -> Optional[str]:
+    """Render a stored analysis with the current template; stored HTML is never served."""
     if analysis_id in _report_cache:
         _report_cache.move_to_end(analysis_id)
         return _report_cache[analysis_id]
+    from signalpilot.report.html import generate_html_report
     from signalpilot.storage.analysis_store import AnalysisStore
 
-    html = AnalysisStore().load_html(analysis_id)
-    if html:
-        _cache_report(analysis_id, html)
+    analysis = AnalysisStore().load_strict(analysis_id)
+    if analysis is None:
+        return None
+    html = generate_html_report(analysis)
+    _cache_report(analysis_id, html)
     return html
 
 
@@ -555,6 +559,20 @@ let progStart = 0;
   await Promise.all([loadNS(), checkAI(), loadRecent(), checkCluster()]);
 })();
 
+/* ── DOM ── server and cluster values only ever become text nodes, never markup. */
+function node(tag, text, className, css) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (css) el.style.cssText = css;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function option(value, label) {
+  const el = node('option', label);
+  el.value = value;
+  return el;
+}
+
 /* ── NAMESPACES ── */
 async function loadNS() {
   const sel = document.getElementById('ns');
@@ -566,12 +584,11 @@ async function loadNS() {
       throw new Error(msg);
     }
     const ns = await r.json();
-    sel.innerHTML = '<option value="">— select namespace —</option>' +
-      ns.map(n => `<option value="${n}">${n}</option>`).join('');
+    sel.replaceChildren(option('', '— select namespace —'), ...ns.map(n => option(n, n)));
     if (ns.includes('signalpilot-test')) sel.value = 'signalpilot-test';
     await onNs();
   } catch (e) {
-    sel.innerHTML = '<option value="">Cluster unavailable</option>';
+    sel.replaceChildren(option('', 'Cluster unavailable'));
     showErr(e.message || 'Failed to load namespaces — start your K8s cluster (Rancher Desktop / kubectl).');
   }
 }
@@ -582,11 +599,11 @@ async function onNs() {
   const btn = document.getElementById('run-btn');
   hideErr();
   if (!ns) {
-    dep.innerHTML = '<option value="">Select a namespace first</option>';
+    dep.replaceChildren(option('', 'Select a namespace first'));
     dep.disabled = true; btn.disabled = true; return;
   }
   dep.disabled = true;
-  dep.innerHTML = '<option value="">Loading…</option>';
+  dep.replaceChildren(option('', 'Loading…'));
   btn.disabled = true;
   try {
     const r = await fetch('/api/deployments/' + encodeURIComponent(ns));
@@ -595,12 +612,13 @@ async function onNs() {
       throw new Error(body.detail || r.statusText);
     }
     const deps = await r.json();
-    dep.innerHTML = '<option value="">Namespace-wide (single scan)</option>' +
-      '<option value="__all__">All deployments (full scan)</option>' +
-      deps.map(d => `<option value="${d}">${d}</option>`).join('');
+    dep.replaceChildren(
+      option('', 'Namespace-wide (single scan)'),
+      option('__all__', 'All deployments (full scan)'),
+      ...deps.map(d => option(d, d)));
     dep.disabled = false;
   } catch (e) {
-    dep.innerHTML = '<option value="">Could not load deployments</option>';
+    dep.replaceChildren(option('', 'Could not load deployments'));
     showErr(e.message);
   }
   btn.disabled = false;
@@ -696,11 +714,12 @@ function setProg(pct, step, stepId, current, total, deployment) {
   }
   const idx = stepId ? STEP_IDS.indexOf(stepId) : STEP_NAMES.findIndex(s => s === step);
   const curIdx = idx >= 0 ? idx : 0;
-  document.getElementById('steps').innerHTML = STEP_NAMES.map((s, i) => {
+  document.getElementById('steps').replaceChildren(...STEP_NAMES.map((s, i) => {
     const cls = i < curIdx ? 'done' : i === curIdx ? 'active' : '';
-    const dc  = i === curIdx ? 'spin' : '';
-    return `<div class="step-row ${cls}"><div class="step-dot ${dc}"></div>${s}</div>`;
-  }).join('');
+    const row = node('div', undefined, `step-row ${cls}`);
+    row.append(node('div', undefined, i === curIdx ? 'step-dot spin' : 'step-dot'), s);
+    return row;
+  }));
 }
 
 /* ── ERRORS ── */
@@ -723,7 +742,7 @@ function setP(p) {
 }
 function populateModels() {
   const sel = document.getElementById('ai-model');
-  sel.innerHTML = MODELS[curProvider].map(m => `<option value="${m}">${m}</option>`).join('');
+  sel.replaceChildren(...MODELS[curProvider].map(m => option(m, m)));
 }
 function toggleEye() {
   const inp = document.getElementById('ai-key');
@@ -800,32 +819,36 @@ async function runSizing() {
   const el = document.getElementById('size-results');
   btn.disabled = true;
   lbl.textContent = 'Scanning…';
-  el.innerHTML = '<div style="color:var(--muted);font-size:.78rem">Scanning workloads…</div>';
+  const note = (text, css) => node('div', text, '', css);
+  const muted = 'color:var(--muted);font-size:.78rem';
+  el.replaceChildren(note('Scanning workloads…', muted));
   try {
     const r = await fetch('/api/sizing/' + encodeURIComponent(ns));
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     const data = await r.json();
-    if (data.warnings && data.warnings.length) {
-      el.innerHTML = data.warnings.map(w => `<div style="color:#fde68a;font-size:.75rem;margin-bottom:.35rem">⚠ ${w}</div>`).join('');
-    }
+    const warnings = (data.warnings || []).map(
+      w => note('⚠ ' + w, 'color:#fde68a;font-size:.75rem;margin-bottom:.35rem'));
     if (!data.recommendations || !data.recommendations.length) {
-      el.innerHTML += `<div style="color:var(--muted);font-size:.78rem;padding:.5rem 0">${data.metrics_available === false ? 'Metrics-server unavailable — cannot compute usage-based recommendations.' : 'No sizing changes recommended.'}</div>`;
+      el.replaceChildren(...warnings, note(data.metrics_available === false
+        ? 'Metrics-server unavailable — cannot compute usage-based recommendations.'
+        : 'No sizing changes recommended.', muted + ';padding:.5rem 0'));
       return;
     }
-    el.innerHTML = (data.warnings || []).map(w => `<div style="color:#fde68a;font-size:.75rem;margin-bottom:.35rem">⚠ ${w}</div>`).join('') +
-      data.recommendations.slice(0, 12).map(rec => {
-        const urg = rec.urgency || 'info';
-        const memPct = rec.mem_saturation_pct != null ? Math.round(rec.mem_saturation_pct) + '% mem' : '';
-        const cpuPct = rec.cpu_saturation_pct != null ? Math.round(rec.cpu_saturation_pct) + '% cpu' : '';
-        const sat = [memPct, cpuPct].filter(Boolean).join(' · ');
-        return `<div class="size-row">
-          <div><div class="size-dep">${rec.deployment}/${rec.container}</div>
-          <div class="size-meta">${rec.rationale}${sat ? ' · ' + sat : ''}</div></div>
-          <span class="size-urg ${urg}">${urg.toUpperCase()}</span>
-        </div>`;
-      }).join('');
+    el.replaceChildren(...warnings, ...data.recommendations.slice(0, 12).map(rec => {
+      const urg = rec.urgency || 'info';
+      const memPct = rec.mem_saturation_pct != null ? Math.round(rec.mem_saturation_pct) + '% mem' : '';
+      const cpuPct = rec.cpu_saturation_pct != null ? Math.round(rec.cpu_saturation_pct) + '% cpu' : '';
+      const sat = [memPct, cpuPct].filter(Boolean).join(' · ');
+      const info = node('div');
+      info.append(
+        node('div', `${rec.deployment}/${rec.container}`, 'size-dep'),
+        node('div', rec.rationale + (sat ? ' · ' + sat : ''), 'size-meta'));
+      const row = node('div', undefined, 'size-row');
+      row.append(info, node('span', urg.toUpperCase(), `size-urg ${urg}`));
+      return row;
+    }));
   } catch (e) {
-    el.innerHTML = `<div style="color:#fca5a5;font-size:.78rem">${e.message}</div>`;
+    el.replaceChildren(note(e.message, 'color:#fca5a5;font-size:.78rem'));
   } finally {
     btn.disabled = false;
     lbl.textContent = 'Scan sizing';
@@ -848,20 +871,27 @@ async function loadRecent() {
     const r = await fetch('/api/analyses');
     const rows = await r.json();
     if (!rows.length) {
-      el.innerHTML = '<div style="color:var(--muted);font-size:.8rem;text-align:center;padding:1rem 0">No analyses yet — run one above</div>';
+      el.replaceChildren(node('div', 'No analyses yet — run one above', '',
+        'color:var(--muted);font-size:.8rem;text-align:center;padding:1rem 0'));
       return;
     }
-    el.innerHTML = rows.slice(0, 8).map(row => {
+    el.replaceChildren(...rows.slice(0, 8).map(row => {
       const sev = row.top_severity || 'ok';
       const badge = sev === 'critical' ? 'b-crit' : sev === 'high' ? 'b-high' : 'b-ok';
       const label = row.deployment ? `${row.namespace}/${row.deployment}` : row.namespace;
       const ai = row.ai_polished ? ' · AI ✓' : '';
-      return `<a class="recent-item" href="/analyze/result/${row.id}" style="text-decoration:none;color:inherit">
-        <div><div class="ri-ns">${label}</div><div class="ri-meta">${row.finding_count} finding(s) · ${row.id}${ai}</div></div>
-        <span class="badge ${badge}">VIEW</span></a>`;
-    }).join('');
+      const link = node('a', undefined, 'recent-item', 'text-decoration:none;color:inherit');
+      link.href = '/analyze/result/' + encodeURIComponent(row.id);
+      const info = node('div');
+      info.append(
+        node('div', label, 'ri-ns'),
+        node('div', `${row.finding_count} finding(s) · ${row.id}${ai}`, 'ri-meta'));
+      link.append(info, node('span', 'VIEW', `badge ${badge}`));
+      return link;
+    }));
   } catch {
-    el.innerHTML = '<div style="color:var(--muted);font-size:.8rem;padding:1rem 0">Could not load history</div>';
+    el.replaceChildren(node('div', 'Could not load history', '',
+      'color:var(--muted);font-size:.8rem;padding:1rem 0'));
   }
 }
 </script>
@@ -1023,7 +1053,6 @@ def create_app() -> FastAPI:
                     from kubernetes.client.exceptions import ApiException
 
                     from signalpilot.analysis.options import AnalysisOptions
-                    from signalpilot.report.html import generate_html_report
 
                     _load_kube()
 
@@ -1045,7 +1074,6 @@ def create_app() -> FastAPI:
                     batch_mode = all_deployments or deployment == "__all__"
                     if batch_mode:
                         from signalpilot.analysis.batch import list_deployments, run_all_deployments
-                        from signalpilot.storage.analysis_store import AnalysisStore
 
                         try:
                             dep_names = list_deployments(namespace)
@@ -1135,10 +1163,7 @@ def create_app() -> FastAPI:
                                 logger.warning("AI narrative phase failed (batch): %s", exc)
 
                         emit({"type": "progress", "pct": 98, "step": "Rendering report…", "step_id": "render"})
-                        html_content = AnalysisStore().load_html(analysis.id)
-                        if not html_content:
-                            html_content = generate_html_report(analysis)
-                        _cache_report(analysis.id, html_content)
+                        _report_cache.pop(analysis.id, None)
                         emit(
                             {
                                 "type": "complete",
@@ -1224,7 +1249,6 @@ def create_app() -> FastAPI:
                     from pathlib import Path
 
                     from signalpilot.config import get_settings
-                    from signalpilot.storage.analysis_store import AnalysisStore
                     from signalpilot.storage.config_store import load_user_config
 
                     user_cfg = load_user_config(Path(get_settings().data_dir))
@@ -1245,10 +1269,7 @@ def create_app() -> FastAPI:
                             logger.warning("AI narrative phase failed: %s", exc)
 
                     emit({"type": "progress", "pct": 95, "step": "Rendering report…", "step_id": "render", "phase": "deliver"})
-                    html_content = AnalysisStore().load_html(analysis.id)
-                    if not html_content:
-                        html_content = generate_html_report(analysis)
-                    _cache_report(analysis.id, html_content)
+                    _report_cache.pop(analysis.id, None)
                     emit(
                         {
                             "type": "complete",
@@ -1323,7 +1344,12 @@ def create_app() -> FastAPI:
 
     @web_app.get("/analyze/result/{analysis_id}", response_class=HTMLResponse)
     def analysis_result(analysis_id: str) -> HTMLResponse:
-        content = _load_report_html(analysis_id)
+        from signalpilot.storage.analysis_store import StoredAnalysisError
+
+        try:
+            content = _load_report_html(analysis_id)
+        except StoredAnalysisError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         if content is None:
             raise HTTPException(status_code=404, detail="Report not found or expired")
         return HTMLResponse(content=content)
@@ -1411,7 +1437,6 @@ def create_app() -> FastAPI:
     def narrate_analysis(analysis_id: str) -> dict:
         """Phase 2: apply LLM narrative to a saved analysis."""
         from signalpilot.narrate.apply import apply_ai_narrative
-        from signalpilot.storage.analysis_store import AnalysisStore
 
         try:
             analysis = apply_ai_narrative(analysis_id)
@@ -1419,9 +1444,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        html = AnalysisStore().load_html(analysis_id) or ""
-        if html:
-            _cache_report(analysis_id, html)
+        _report_cache.pop(analysis_id, None)
         return {"status": "ok", "analysis_id": analysis.id, "ai_polished": analysis.ai_polished}
 
     @web_app.get("/api/analyses/{analysis_id}")

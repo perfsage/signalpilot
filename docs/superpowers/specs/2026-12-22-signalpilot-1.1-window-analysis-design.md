@@ -127,7 +127,7 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 - Raise `PrometheusQueryError` (a `RuntimeError`) on transport errors, non-200 status or `status: "error"`. The message includes the URL, the PromQL and the HTTP status or error type. The registry already turns a collector exception into `collection_errors` + `degraded=True`.
 - **Behaviour change (documented in CHANGELOG):** a Prometheus outage now marks the analysis degraded, and `gate` fails on degraded analyses, as it already does for other collectors.
 
-The HTML report autoescapes every value (the template's `.j2` suffix previously left escaping off).
+The HTML report autoescapes every value (the template's `.j2` suffix previously left escaping off). The dashboard serves a saved report by re-rendering its stored analysis JSON; if that JSON cannot be loaded it returns an explicit HTTP 500 and never the saved HTML. Dashboard JavaScript inserts server- and cluster-derived values as text nodes only.
 
 ### 4.3 Code changes
 

@@ -74,22 +74,37 @@ class PrometheusCollector(BaseCollector):
     def __init__(self, settings=None):
         self._settings = settings or get_settings()
         self._base_url: Optional[str] = None
+        self.tried_urls: list[str] = []
+        self.unavailable_reason: Optional[str] = None
+
+    @property
+    def configured_url(self) -> Optional[str]:
+        """The operator's Prometheus URL; when set, no other address is tried."""
+        url = self._settings.prometheus_url
+        return url.rstrip("/") if url else None
 
     def is_available(self) -> bool:
-        """Check if Prometheus is reachable. Cache the URL."""
-        urls = []
-        if self._settings.prometheus_url:
-            urls.append(self._settings.prometheus_url)
-        urls.extend(COMMON_PROMETHEUS_URLS)
+        """Check if Prometheus is reachable. Cache the URL, or record why it is not."""
+        configured = self.configured_url
+        self.tried_urls = [configured] if configured else list(COMMON_PROMETHEUS_URLS)
+        timeout = self._settings.prometheus_timeout_s if configured else 3.0
+        reason = ""
 
-        for url in urls:
+        for url in self.tried_urls:
             try:
-                r = httpx.get(f"{url}/api/v1/query", params={"query": "up"}, timeout=3.0)
-                if r.status_code == 200:
-                    self._base_url = url
-                    return True
-            except Exception:
+                r = httpx.get(f"{url}/api/v1/query", params={"query": "up"}, timeout=timeout)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
                 continue
+            if r.status_code == 200:
+                self._base_url = url
+                self.unavailable_reason = None
+                return True
+            reason = f"HTTP {r.status_code}"
+        if configured:
+            self.unavailable_reason = (
+                f"configured Prometheus is unavailable: url={configured} reason={reason}"
+            )
         return False
 
     def collect(
@@ -101,6 +116,8 @@ class PrometheusCollector(BaseCollector):
         **kwargs,
     ) -> list[Signal]:
         if not self._base_url and not self.is_available():
+            if self.unavailable_reason:
+                raise PrometheusQueryError(self.unavailable_reason)
             return []
 
         if since_ts is not None and until_ts is not None:

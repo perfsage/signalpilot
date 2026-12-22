@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader
 
 from signalpilot.models import Analysis, Severity
 
@@ -120,7 +120,7 @@ def generate_html_report(analysis: Analysis, output_path: Optional[Path] = None)
     template_dir = Path(__file__).parent / "templates"
     env = Environment(
         loader=FileSystemLoader(str(template_dir)),
-        autoescape=select_autoescape(["html"]),
+        autoescape=True,
     )
     env.filters["severity_color"] = lambda s: _SEVERITY_COLOR.get(Severity(s), "#666")
     env.filters["severity_css"] = _filter_severity_css

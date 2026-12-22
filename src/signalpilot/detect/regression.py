@@ -98,7 +98,8 @@ def detect_regressions(
         after_mean = float(np.mean(after_vals))
         pct_change = (after_mean - before_mean) / max(abs(before_mean), 1e-9)
         z_score = compute_z_score(before_vals, after_vals)
-        is_regression = abs(z_score) >= z_threshold and abs(pct_change) >= min_pct
+        # Every tracked metric is higher-is-worse, so an improvement is never a regression.
+        is_regression = after_mean > before_mean and z_score >= z_threshold and pct_change >= min_pct
 
         windows.append(
             RegressionWindow(

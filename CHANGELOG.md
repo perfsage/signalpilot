@@ -18,8 +18,14 @@ All notable changes to PerfSage SignalPilot are documented here.
 - CPU throttle ratio now divides throttled CFS periods by all periods (1.0 divided throttled seconds by periods).
 - HTTP error rate is aggregated per pod, so the 5xx / total division returns data.
 
+### Security
+
+- The HTML report (also served by the dashboard) now escapes all values. In 1.0, resource names, log templates, event messages and explanations were inserted as raw HTML. Reports saved by earlier versions are not rewritten.
+
 ### Changed
 
+- A configured Prometheus URL is never silently replaced by auto-discovered addresses. If it is unreachable, the analysis is degraded and says why.
+- `latency_spike` no longer fires just because latency data exists; it needs a worse p95, a p95 above `latency_p95_threshold_s` or new slow-request log patterns. Improvements are no longer reported as regressions.
 - A Prometheus query failure now raises a clear error and marks the analysis as degraded instead of being ignored. `signalpilot gate` fails on degraded analyses, as it already did for other sources.
 
 [1.1.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.1.0

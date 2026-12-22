@@ -104,6 +104,10 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 
 **Minimum data rule.** A window analysis needs Prometheus or events to succeed. If the window is historical (current-state sources skipped) and Prometheus is unreachable, the analysis fails with `InsufficientDataError`: *"Analysing a window that ended N min ago needs Prometheus; none reachable (tried: …). Set SIGNALPILOT_PROMETHEUS_URL."*
 
+**Prometheus availability.** When `SIGNALPILOT_PROMETHEUS_URL` (or the persisted setting) is set, only that URL is tried. If it is unreachable or answers non-200, the analysis records a collection error naming the URL and reason and is marked degraded (`gate` fails); in window mode the coverage status is `failed`. When no URL is set and auto-discovery finds nothing, coverage is `skipped` and the analysis is not degraded. A historical window still fails with `InsufficientDataError`, listing the URLs tried.
+
+**Latency rule.** `latency_spike` fires only on a worsening p95 regression, a p95 above `latency_p95_threshold_s` (default 1.0 s), or a new slow-request log pattern. Regressions are direction-aware: every tracked metric is higher-is-worse, so an improvement is never a regression (also applies to deploy-anchored analysis).
+
 **Regression detection.** Before = timeline signals in `[baseline_start, baseline_end)`, after = `[start, end]`, using the existing IQR + z-score detector with no target-name filter (pod scoping already happens in the queries).
 
 **Prometheus range step.** `step_s = max(15, ceil((end − baseline_start) / 600))`, so each series has at most about 600 points. The `rate()` range is `max(4 × step_s, 60)` seconds so short tests are not smoothed away.
@@ -116,6 +120,8 @@ signalpilot gate shop -d checkout --window 1797948000000..1797949800000 --format
 - HTTP error rate becomes `sum by (pod) (rate(…{status=~"5.."}[r])) / sum by (pod) (rate(…[r]))`. In 1.0 the two sides had different label sets (`status`), so Prometheus' one-to-one matching returned nothing.
 - Raise `PrometheusQueryError` (a `RuntimeError`) on transport errors, non-200 status or `status: "error"`. The message includes the URL, the PromQL and the HTTP status or error type. The registry already turns a collector exception into `collection_errors` + `degraded=True`.
 - **Behaviour change (documented in CHANGELOG):** a Prometheus outage now marks the analysis degraded, and `gate` fails on degraded analyses, as it already does for other collectors.
+
+The HTML report autoescapes every value (the template's `.j2` suffix previously left escaping off).
 
 ### 4.3 Code changes
 

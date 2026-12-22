@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     regression_z_score_threshold: float = 2.0
     regression_min_pct_change: float = 0.20
 
+    # RCA: a p95 above this is reported as high latency even without a baseline
+    latency_p95_threshold_s: float = 1.0
+
     # Log analysis
     log_tail_lines: int = 5000
     log_max_clusters: int = 200

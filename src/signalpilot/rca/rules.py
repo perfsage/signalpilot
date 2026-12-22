@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
+from signalpilot.config import get_settings
 from signalpilot.models import (
     DeployChange,
     Finding,
@@ -54,8 +55,9 @@ class RcaContext:
         return [s for s in self.signals if s.kind == kind]
 
     def has_regression(self, metric: str) -> Optional[RegressionWindow]:
+        """A worsening regression of *metric*. All tracked metrics are higher-is-worse."""
         for r in self.regressions:
-            if r.metric == metric and r.is_regression:
+            if r.metric == metric and r.is_regression and r.after_mean > r.before_mean:
                 return r
         return None
 
@@ -489,31 +491,54 @@ def rule_code_regression(ctx: RcaContext) -> list[Finding]:
 
 
 def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
-    """WARN/slow latency patterns in logs → p95 regression."""
+    """A worse p95, a p95 above the configured threshold, or new slow-request log patterns."""
+    threshold_s = get_settings().latency_p95_threshold_s
     latency_clusters = [
         c for c in ctx.log_clusters
         if c.is_new and any(
             kw in c.template.lower()
-            for kw in ("slow", "latency", "p95", "p99", "warn", "timeout", "deadline")
+            for kw in ("slow", "latency", "p95", "p99", "timeout", "deadline")
         )
     ]
-    latency_reg = ctx.has_regression(SignalKind.LATENCY_P95.value)
-    prom_sigs = ctx.signals_by_kind(SignalKind.LATENCY_P95)
+    regression = ctx.has_regression(SignalKind.LATENCY_P95.value)
+    p95_sigs = sorted(
+        ctx.signals_by_kind(SignalKind.LATENCY_P95), key=lambda s: s.value or 0.0, reverse=True
+    )
+    peak_s = (p95_sigs[0].value or 0.0) if p95_sigs else 0.0
+    above_threshold = peak_s > threshold_s
 
-    if not latency_clusters and not prom_sigs and not latency_reg:
+    if not (latency_clusters or regression or above_threshold):
         return []
 
-    evidence: list = list(latency_clusters[:3]) + list(prom_sigs[:2])
+    evidence: list = list(latency_clusters[:3])
+    if regression or above_threshold:
+        evidence.extend(p95_sigs[:2])
     # Corroborate with log error rate signals that show slow request patterns
     log_sigs = [s for s in ctx.signals_by_kind(SignalKind.LOG_ERROR_RATE)
                 if s.value and s.value > 0]
     evidence.extend(log_sigs[:1])
 
-    primary_cluster = latency_clusters[0] if latency_clusters else None
-    primary_sig = prom_sigs[0] if prom_sigs else None
-
     if not evidence:
         return []
+
+    if regression:
+        change = f"p95 rose from {regression.before_mean * 1000:.0f}ms to {regression.after_mean * 1000:.0f}ms"
+        title = f"Latency regression — {change}"
+        explanation = f"Request latency got worse: {change}. "
+    elif above_threshold:
+        title = f"High latency — p95 peaked at {peak_s * 1000:.0f}ms"
+        explanation = (
+            f"The p95 latency peaked at {peak_s * 1000:.0f}ms, above the "
+            f"{threshold_s * 1000:.0f}ms threshold. "
+        )
+    else:
+        title = "Slow-request patterns in logs"
+        explanation = ""
+    if latency_clusters:
+        explanation += (
+            f"{len(latency_clusters)} new slow-request log pattern(s) appeared, "
+            f"for example '{latency_clusters[0].template[:80]}'. "
+        )
 
     target = Target(
         kind="Deployment",
@@ -525,24 +550,15 @@ def rule_latency_spike(ctx: RcaContext) -> list[Finding]:
     if latency_clusters:
         confidence = min(confidence + 0.05 * len(latency_clusters), 0.95)
 
-    sample = (
-        primary_cluster.template[:80] if primary_cluster
-        else (primary_sig.message[:80] if primary_sig else "latency spike detected")
-    )
-
     return [Finding(
         id=_finding_id(),
-        title="Latency spike — p95 regression detected in logs",
+        title=title,
         severity=Severity.HIGH,
         confidence=confidence,
         blast_radius=0.0,
         target=target,
         evidence=evidence,
-        explanation=(
-            f"Log patterns indicate p95 latency regression: '{sample}'. "
-            + (f"{len(latency_clusters)} new slow-request pattern(s) appeared. " if latency_clusters else "")
-            + "Profile the application to find the slow code path."
-        ),
+        explanation=explanation + "Profile the application to find the slow code path.",
         fixes=[
             Fix(
                 description="Check slow request patterns in logs",

@@ -859,12 +859,12 @@ body {
     <div class="summary-panel-header">
       {{ analysis.window.start.strftime('%Y-%m-%d %H:%M:%S') }} → {{ analysis.window.end.strftime('%Y-%m-%d %H:%M:%S') }} UTC
       · baseline {{ analysis.window.baseline_start.strftime('%H:%M:%S') }} → {{ analysis.window.baseline_end.strftime('%H:%M:%S') }}
-      · step {{ analysis.window.step_s }}s{% if analysis.run_id %} · run {{ analysis.run_id | e }}{% endif %}
+      · step {{ analysis.window.step_s }}s{% if analysis.run_id %} · run {{ analysis.run_id }}{% endif %}
     </div>
     <table class="coverage-table">
       <tr><th>Source</th><th>Coverage</th><th>Detail</th></tr>
       {% for c in analysis.source_coverage %}
-      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail | e }}</td></tr>
+      <tr><td>{{ c.source | source_label }}</td><td>{{ c.status }}</td><td>{{ c.detail }}</td></tr>
       {% endfor %}
     </table>
   </div>

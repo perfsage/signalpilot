@@ -56,10 +56,12 @@ def collect_for_window(
     include_snapshot = ended_ago_s <= settings.snapshot_tolerance_s
     registered = registry.registered_names()
     if not include_snapshot and "prometheus" not in registered:
+        reason = registry.unavailable.get("prometheus")
         raise InsufficientDataError(
             f"Analysing a window that ended {ended_ago_s / 60:.0f} min ago needs Prometheus; "
-            "none was reachable at SIGNALPILOT_PROMETHEUS_URL or the common in-cluster "
-            "addresses. Set SIGNALPILOT_PROMETHEUS_URL."
+            f"none reachable (tried: {', '.join(registry.prometheus_tried_urls) or 'none'}). "
+            + (f"{reason}. " if reason else "")
+            + "Set SIGNALPILOT_PROMETHEUS_URL."
         )
     exclude = frozenset() if include_snapshot else SNAPSHOT_SOURCES
     result = registry.collect_all(
@@ -87,7 +89,8 @@ def collect_for_window(
     rca_signals.extend(peak_per_series(prometheus_points, window))
     errors = list(result.errors)
     coverage = _registry_coverage(
-        registered, exclude, result, settings, step_s, ended_ago_s, baseline, now
+        registered, exclude, result, settings, step_s, ended_ago_s, baseline, now,
+        unavailable=registry.unavailable, tried_urls=registry.prometheus_tried_urls,
     )
 
     baseline_logs = ""
@@ -132,12 +135,22 @@ def _registry_coverage(
     ended_ago_s: float,
     baseline: TimeWindow,
     now: datetime,
+    *,
+    unavailable: dict[str, str],
+    tried_urls: list[str],
 ) -> list[SourceCoverage]:
     coverage: list[SourceCoverage] = []
-    if "prometheus" not in registered:
+    if "prometheus" in unavailable:
+        coverage.append(SourceCoverage(
+            source="prometheus", status="failed", detail=unavailable["prometheus"]
+        ))
+    elif "prometheus" not in registered:
         coverage.append(SourceCoverage(
             source="prometheus", status="skipped",
-            detail="not reachable; set SIGNALPILOT_PROMETHEUS_URL",
+            detail=(
+                f"not found (tried: {', '.join(tried_urls) or 'none'}); "
+                "set SIGNALPILOT_PROMETHEUS_URL"
+            ),
         ))
     for name in sorted(registered):
         if name in exclude:

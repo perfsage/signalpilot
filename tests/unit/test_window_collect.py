@@ -36,6 +36,8 @@ def _registry(names: list[str], result: CollectionResult) -> MagicMock:
     registry = MagicMock()
     registry.registered_names.return_value = names
     registry.collect_all.return_value = result
+    registry.unavailable = {}
+    registry.prometheus_tried_urls = []
     return registry
 
 

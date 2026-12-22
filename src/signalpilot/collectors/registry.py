@@ -45,6 +45,9 @@ class CollectorRegistry:
     def __init__(self, settings=None) -> None:
         self._settings = settings
         self._collectors: list[BaseCollector] = []
+        # Sources the operator configured that could not be reached: name -> reason
+        self.unavailable: dict[str, str] = {}
+        self.prometheus_tried_urls: list[str] = []
 
     def register(self, collector: BaseCollector) -> None:
         """Add *collector* to the registry unconditionally."""
@@ -70,8 +73,14 @@ class CollectorRegistry:
         _core = {"KubeApiCollector", "EventsCollector"}
         for collector in candidates:
             try:
-                if collector.is_available():
+                available = collector.is_available()
+                if available:
                     self._collectors.append(collector)
+                if isinstance(collector, PrometheusCollector):
+                    self.prometheus_tried_urls = collector.tried_urls
+                    if not available and collector.unavailable_reason:
+                        self.unavailable[collector.name] = collector.unavailable_reason
+                        logger.warning(collector.unavailable_reason)
             except Exception as exc:
                 cname = type(collector).__name__
                 if cname in _core:
@@ -137,6 +146,11 @@ class CollectorRegistry:
                 else:
                     result.signals.extend(batch or [])
                     result.succeeded.append(name)
+
+        for name, reason in self.unavailable.items():
+            if name not in exclude:
+                result.errors.append(f"{name}: {reason}")
+                result.failed.append(name)
 
         if require_core:
             core_registered = [c.name for c in selected if c.name in _CORE_COLLECTORS]

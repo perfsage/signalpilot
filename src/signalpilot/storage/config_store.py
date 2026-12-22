@@ -38,6 +38,9 @@ class UserConfig(BaseModel):
 
 
 def load_user_config(data_dir: Path) -> UserConfig:
+    if not (data_dir / "signalpilot.db").exists() and not (data_dir / "config.json").exists():
+        # Nothing saved yet: do not create the data directory just to read defaults.
+        return UserConfig()
     data_dir.mkdir(parents=True, exist_ok=True)
     migrate_json_config_to_sqlite(data_dir)
 

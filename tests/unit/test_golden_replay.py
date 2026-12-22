@@ -18,7 +18,7 @@ from signalpilot.config import get_settings
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "tests" / "fixtures" / "recordings"
-EXPECTED: dict[str, Any] = json.loads((FIXTURES / "expected.json").read_text())
+EXPECTED: dict[str, Any] = json.loads((REPO / "tests" / "fixtures" / "recordings.expected.json").read_text())
 CONFIDENCE_TOLERANCE = 0.05
 
 

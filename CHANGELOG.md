@@ -14,10 +14,12 @@ All notable changes to PerfSage SignalPilot are documented here.
 
 ### Security
 
-- The web server answers only to the host names in `web_allowed_hosts` (`127.0.0.1`, `localhost`, `::1` by default; add more with `--allow-host`), which stops DNS rebinding, and refuses requests whose `Origin` is another site. Earlier versions had neither check. If you reach the dashboard through another name, start it with `--allow-host <name>`.
+- The web server answers only to the host names in `web_allowed_hosts` (`127.0.0.1`, `localhost`, `::1` by default; add more with `--allow-host`), which stops DNS rebinding, and refuses requests started by another site (`Origin` or `Sec-Fetch-Site`); a link from elsewhere may still open the dashboard or a report. Earlier versions had neither check. If you reach the dashboard through another name, start it with `--allow-host <name>`.
 
 ### Changed
 
+- Log redaction also covers quoted JSON keys (`"password": "…"`), `passwd`, `pwd`, `api-key` / `x-api-key` and `access_key`.
+- Reading settings no longer creates `.signalpilot/` when nothing has been saved, so `replay` and `signalpilot mcp` work from a read-only directory.
 - The analysis pipeline is split into collection and analysis, so live analysis, replay, the MCP server and load-test mode share the same steps.
 
 [1.2.0]: https://github.com/perfsage/signalpilot/releases/tag/v1.2.0

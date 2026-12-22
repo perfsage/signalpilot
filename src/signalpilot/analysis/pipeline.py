@@ -408,6 +408,7 @@ class AnalysisPipeline:
             logs=LogsCollector(settings, tail_lines=settings.log_tail_lines),
             now=datetime.now(timezone.utc),
             on_collector_done=collector_progress,
+            sampled=options.samples is not None and options.samples.samples > 0,
         )
         if options.samples is not None:
             collected = merge_samples(collected, options.samples, window, namespace)

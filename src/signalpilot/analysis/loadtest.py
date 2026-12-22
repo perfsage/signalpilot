@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 RUN_CONTEXT_SCHEMA_RE = re.compile(r"^perfsage\.run-context/1\.(0|[1-9][0-9]*)$")
 _NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+# DNS-1123 subdomain: Deployment and other workload names may contain dots.
+_WORKLOAD_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
 _RFC3339_RE = re.compile(
     r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:"
     r"([0-5][0-9]|60)(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
@@ -221,6 +223,7 @@ class RunRequest:
     deployment: Optional[str]
     start: Optional[datetime]
     end: Optional[datetime]
+    context: Optional[str] = None
 
 
 def _field_error(path: str, value: object, reason: str) -> LoadTestError:
@@ -254,6 +257,10 @@ def parse_run_context(payload: object) -> RunRequest:
         raise _field_error(
             "run_id", run_id, f"must be at most {MAX_RUN_ID_LENGTH} printable characters"
         )
+    if "/" in run_id:
+        raise _field_error(
+            "run_id", run_id, "must not contain '/': the run is addressed as /api/loadtest/runs/{run_id}"
+        )
     project = payload.get("project")
     if not isinstance(project, str) or not project:
         raise _field_error("project", project, "is required and must be a non-empty string")
@@ -266,9 +273,12 @@ def parse_run_context(payload: object) -> RunRequest:
         )
     workloads = k8s.get("workloads", []) if isinstance(k8s, dict) else []
     if not isinstance(workloads, list) or not all(
-        isinstance(w, str) and _NAME_RE.match(w) for w in workloads
+        isinstance(w, str) and _WORKLOAD_RE.match(w) for w in workloads
     ):
         raise _field_error("sut.k8s.workloads", workloads, "must be a list of workload names")
+    kube_context = k8s.get("context") if isinstance(k8s, dict) else None
+    if kube_context is not None and (not isinstance(kube_context, str) or not kube_context):
+        raise _field_error("sut.k8s.context", kube_context, "must be a non-empty string")
     window = payload.get("window")
     start = end = None
     if window is not None:
@@ -286,6 +296,7 @@ def parse_run_context(payload: object) -> RunRequest:
         deployment=workloads[0] if len(workloads) == 1 else None,
         start=start,
         end=end,
+        context=kube_context,
     )
 
 
@@ -332,7 +343,9 @@ class LoadTestManager:
         max_active: int = 4,
         max_kept: int = 100,
         now: Callable[[], datetime] = _utcnow,
+        active_context: Callable[[], Optional[str]] = lambda: None,
     ) -> None:
+        """*active_context* names the kubeconfig context that is sampled (None when unknown)."""
         if interval_s <= 0:
             raise ValueError(f"loadtest sample interval must be positive, got {interval_s}")
         self._sampler_factory = sampler_factory
@@ -342,12 +355,20 @@ class LoadTestManager:
         self._max_active = max_active
         self._max_kept = max_kept
         self._now = now
+        self._active_context = active_context
         self._lock = threading.Lock()
         self._runs: OrderedDict[str, LoadTestRun] = OrderedDict()
 
     def start(self, context: object) -> tuple[LoadTestRun, bool]:
         """Register the run in *context* and start sampling. Returns (run, created)."""
         request = parse_run_context(context)
+        if request.context is not None:
+            active = self._active_context()
+            if active is not None and active != request.context:
+                raise _field_error(
+                    "sut.k8s.context", request.context,
+                    f"is not the cluster this server samples (kubeconfig context {active!r})",
+                )
         now = self._now()
         start = request.start or now
         if start > now + FUTURE_TOLERANCE:
@@ -428,7 +449,8 @@ class LoadTestManager:
         now = self._now()
         if body is None:
             end = run.context_end or now
-        elif isinstance(body, dict) and set(body) <= {"end"}:
+        elif isinstance(body, dict):
+            # Unknown properties are allowed (perfsage-spec loadtest-end/0); only "end" is read.
             raw = body.get("end")
             end = run.context_end or now if raw is None else _parse_rfc3339("end", raw)
         else:
@@ -466,10 +488,25 @@ class LoadTestManager:
                 run.accumulator.add_failure(f"sample failed: {exc}")
                 logger.warning("Load-test run %s: sample failed: %s", run.run_id, exc)
             if self._now() >= deadline:
-                run.accumulator.add_failure(f"sampling stopped after {MAX_WINDOW}")
+                self._abandon(run)
                 return
             if run.stop.wait(self._interval_s):
                 return
+
+    def _abandon(self, run: LoadTestRun) -> None:
+        """A run not ended within the longest analysable window fails and frees its slot."""
+        with self._lock:
+            if run.state != "running":
+                return
+            run.state = "failed"
+            run.error = (
+                f"the run was not ended within {MAX_WINDOW}; analyse the part you need with "
+                "signalpilot analyze --window"
+            )
+            run.accumulator = SampleAccumulator(self._interval_s, 0)
+            self._evict_locked()
+        run.stop.set()
+        logger.warning("Load-test run %s: %s", run.run_id, run.error)
 
     def _analyse_run(self, run: LoadTestRun) -> None:
         from signalpilot.analysis.options import AnalysisOptions
@@ -486,6 +523,8 @@ class LoadTestManager:
                 analysis_id=run.analysis_id,
                 samples=run.accumulator.evidence(),
             )
+            # Only the status is needed from now on; do not keep the samples of finished runs.
+            run.accumulator = SampleAccumulator(self._interval_s, 0)
             self._analyse(options)
         except Exception as exc:
             message = str(exc).strip() or type(exc).__name__

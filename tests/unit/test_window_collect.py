@@ -102,6 +102,18 @@ class TestHistoricalWindow:
             _run(registry, _logs(), now=T(17))
         registry.collect_all.assert_not_called()
 
+    def test_a_sampled_load_test_run_does_not_need_prometheus(self) -> None:
+        result = CollectionResult(signals=[_sig(SignalSource.EVENTS, SignalKind.EVENT, T(14, 5))], succeeded=["events"])
+        registry = _registry(["kube_api", "events"], result)
+        out = collect_for_window(
+            "shop", "api", WINDOW, BASELINE, settings=Settings(), pod_selector=MagicMock(),
+            registry=registry, logs=_logs(), now=T(17), sampled=True,
+        )
+        assert registry.collect_all.call_args.kwargs["exclude"] == frozenset(
+            {"kube_api", "metrics_server", "cadvisor", "network"}
+        )
+        assert [s.ts for s in out.rca_signals] == [T(14, 5)]
+
 
 class TestRecentWindow:
     SHORT = TimeWindow(T(14), T(14, 10))

@@ -154,6 +154,33 @@ async def test_pipeline_errors_are_reported_without_a_traceback(
     assert not any(r.exc_info for r in caplog.records)
 
 
+async def test_the_golden_fixtures_directory_can_be_replayed() -> None:
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures" / "recordings"
+    async with Client(build_server(Investigator(ReplaySource(fixtures)))) as client:
+        out = _payload(await client.call_tool(
+            "issues", {"namespace": "signalpilot-test", "deployment": "sp-test-oom"}
+        ))
+    assert "oom_killed" in {i["rule_id"] for i in out["issues"]}
+
+
+def test_tools_work_from_a_read_only_directory(
+    replay_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    monkeypatch.chdir(locked)
+    monkeypatch.delenv("SIGNALPILOT_DATA_DIR", raising=False)
+    get_settings.cache_clear()
+    try:
+        out = Investigator(ReplaySource(replay_dir)).issues("shop", deployment="api")
+    finally:
+        locked.chmod(0o755)
+        get_settings.cache_clear()
+    assert out["issues"]
+    assert not (locked / ".signalpilot").exists()
+
+
 def test_cli_explains_a_bad_replay_directory(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 

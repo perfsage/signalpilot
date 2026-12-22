@@ -82,7 +82,7 @@ def main() -> None:
                 expected["scenarios"][manifest] = f"{name}.json.gz"  # type: ignore[index]
             expected["findings"][f"{name}.json.gz"] = findings  # type: ignore[index]
             print(f"{name}: {len(findings)} finding(s): {sorted({f['rule_id'] for f in findings})}")
-    (OUT / "expected.json").write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")
+    (OUT.parent / "recordings.expected.json").write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

@@ -158,9 +158,9 @@ curl localhost:8080/api/loadtest/runs/checkout-500u-42
 # -> {"run_id": …, "state": "running|analysing|done|failed", "analysis_id": …, "error": …}
 ```
 
-The analysis is saved like any other (`/api/analyses/<analysis_id>`, `/analyze/result/<analysis_id>`); its `loadtest` coverage line says how many samples were taken and which pods were seen only while sampling. One workload in `sut.k8s.workloads` analyses that deployment; none or several analyse the whole namespace.
+The analysis is saved like any other (`/api/analyses/<analysis_id>`, `/analyze/result/<analysis_id>`); its `loadtest` coverage line says how many samples were taken and how many pods were seen only while sampling. A run that is not ended within 24 hours fails and stops sampling. One workload in `sut.k8s.workloads` analyses that deployment; none or several analyse the whole namespace.
 
-The server answers only to `127.0.0.1`, `localhost` and `::1`, and refuses cross-origin browser requests. To reach it from another machine, bind it and name the host it is reached by: `signalpilot ui --host 0.0.0.0 --allow-host perf-lab.internal`.
+The server answers only to `127.0.0.1`, `localhost` and `::1`, and refuses requests that another web site starts from a browser (a link from elsewhere may still open the dashboard or a report). To reach it from another machine, bind it and name the host it is reached by: `signalpilot ui --host 0.0.0.0 --allow-host perf-lab.internal`.
 
 ### Ask from your agent (MCP)
 

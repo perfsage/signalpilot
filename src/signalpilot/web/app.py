@@ -155,7 +155,27 @@ class LocalOnlyMiddleware:
                 scope, receive, send, 403, f"Cross-origin request refused: Origin {origin!r} is not {host!r}"
             )
             return
+        # Browsers send no Origin on cross-site GETs (<img>, links); Sec-Fetch-Site tells them apart.
+        site = headers.get("sec-fetch-site", "").lower()
+        if site in ("cross-site", "same-site") and not self._safe_navigation(scope, headers):
+            await self._refuse(
+                scope, receive, send, 403,
+                f"Request started by another site refused (Sec-Fetch-Site: {site}); "
+                "open the dashboard and start it from there",
+            )
+            return
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _safe_navigation(scope: Scope, headers: dict[str, str]) -> bool:
+        """A link from another site may open the dashboard or a report; nothing else."""
+        path = scope.get("path", "")
+        return (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and headers.get("sec-fetch-mode", "").lower() == "navigate"
+            and (path == "/" or (path.startswith("/analyze/result/") and path.count("/") == 3))
+        )
 
     @staticmethod
     def _same_origin(origin: str, host: str) -> bool:
@@ -179,9 +199,14 @@ _MAX_LOADTEST_BODY = 64 * 1024
 
 async def _loadtest_body(request: Request, *, required: bool) -> object:
     """The JSON body of a load-test request, or None when it is empty and optional."""
-    body = await request.body()
-    if len(body) > _MAX_LOADTEST_BODY:
-        raise HTTPException(413, f"Request body is {len(body)} bytes; the limit is {_MAX_LOADTEST_BODY}")
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > _MAX_LOADTEST_BODY:
+        raise HTTPException(413, f"Request body is {declared} bytes; the limit is {_MAX_LOADTEST_BODY}")
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_LOADTEST_BODY:
+            raise HTTPException(413, f"Request body is over the {_MAX_LOADTEST_BODY}-byte limit")
     if not body.strip():
         if required:
             raise HTTPException(422, "Request body must be a Run Context v1 JSON object")
@@ -215,12 +240,25 @@ def _default_loadtest_manager() -> "LoadTestManager":
         _report_cache.pop(analysis.id, None)
         return analysis
 
+    def active_context() -> Optional[str]:
+        """The kubeconfig context that is sampled; None in-cluster or when unknown."""
+        if settings.kube_context:
+            return settings.kube_context
+        from kubernetes import config as kube_config
+
+        try:
+            _contexts, active = kube_config.list_kube_config_contexts(config_file=settings.kubeconfig)
+        except Exception:
+            return None
+        return active.get("name") if active else None
+
     return LoadTestManager(
         sampler_factory=sampler_factory,
         analyse=analyse,
         interval_s=settings.loadtest_sample_interval_s,
         max_log_bytes=settings.max_total_log_bytes,
         max_active=settings.loadtest_max_active_runs,
+        active_context=active_context,
     )
 
 
@@ -1641,8 +1679,9 @@ def create_app(
     @web_app.post("/api/loadtest/runs")
     async def loadtest_start(request: Request) -> JSONResponse:
         context = await _loadtest_body(request, required=True)
-        run, created = manager.start(context)
-        return JSONResponse({"run_id": run.run_id}, status_code=201 if created else 200)
+        run, _created = manager.start(context)
+        # 201 also when the run was already announced: starting is idempotent (protocols §3).
+        return JSONResponse({"run_id": run.run_id}, status_code=201)
 
     @web_app.post("/api/loadtest/runs/{run_id}/end")
     async def loadtest_end(run_id: str, request: Request) -> JSONResponse:

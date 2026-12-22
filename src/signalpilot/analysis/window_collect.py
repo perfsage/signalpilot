@@ -56,13 +56,18 @@ def collect_for_window(
     logs: LogsCollector,
     now: datetime,
     on_collector_done: Optional[CollectorDoneCallback] = None,
+    sampled: bool = False,
 ) -> WindowCollection:
-    """Run every source that can describe ``[baseline.start, window.end]``."""
+    """Run every source that can describe ``[baseline.start, window.end]``.
+
+    *sampled* means the current-state sources were sampled during the window (load-test
+    mode), so an old window does not need Prometheus.
+    """
     step_s = choose_step(baseline.start, window.end)
     ended_ago_s = (now - window.end).total_seconds()
     include_snapshot = ended_ago_s <= settings.snapshot_tolerance_s
     registered = registry.registered_names()
-    if not include_snapshot and "prometheus" not in registered:
+    if not include_snapshot and not sampled and "prometheus" not in registered:
         reason = registry.unavailable.get("prometheus")
         raise InsufficientDataError(
             f"Analysing a window that ended {ended_ago_s / 60:.0f} min ago needs Prometheus; "
@@ -163,7 +168,10 @@ def merge_samples(
     state_keys = {_state_key(s) for s in rca if s.source != SignalSource.EVENTS}
     event_keys = {event_key(s) for s in rca if s.source == SignalSource.EVENTS}
     pods_only_sampled: set[str] = set()
+    late = window.end + timedelta(seconds=samples.interval_s)
     for sampled in samples.signals:
+        if sampled.source.value in SNAPSHOT_SOURCES and sampled.ts > late:
+            continue  # read after the run ended (an earlier explicit end): not evidence for it
         placed = _place_in_window(sampled, window)
         if placed is None:
             continue

@@ -109,6 +109,14 @@ class TestRunContext:
         assert info.value.status_code == 422
         assert f"field {field}=" in info.value.message
 
+    def test_run_id_with_a_slash_is_rejected_because_it_cannot_be_addressed(self) -> None:
+        with pytest.raises(LoadTestError, match="run_id") as info:
+            parse_run_context(context(run_id="ci/repo#12"))
+        assert info.value.status_code == 422
+
+    def test_workload_names_may_contain_dots(self) -> None:
+        assert parse_run_context(context(sut={"k8s": {"namespace": "shop", "workloads": ["api.v2"]}})).deployment == "api.v2"
+
     def test_non_object_is_rejected(self) -> None:
         with pytest.raises(LoadTestError, match="JSON object"):
             parse_run_context(["run"])
@@ -273,7 +281,7 @@ class TestManager:
             ({"end": "2026-12-22T17:59:00Z"}, "not after the run start"),
             ({"end": "2026-12-22T19:00:00Z"}, "in the future"),
             ({"end": "yesterday"}, "field end="),
-            ({"stop": "now"}, "End body must be empty"),
+            (["now"], "End body must be empty"),
         ],
     )
     def test_bad_end_is_rejected_and_the_run_keeps_running(
@@ -287,6 +295,52 @@ class TestManager:
             mgr.end(run.run_id, body)
         assert info.value.status_code == 422
         assert mgr.get(run.run_id).state == "running"
+
+    def test_end_body_may_carry_unknown_fields(self) -> None:
+        clock, analyse = Clock(), Recorder()
+        mgr = manager(FakeSampler(), analyse, clock)
+        run, _ = mgr.start(context())
+        clock.now = NOW + timedelta(minutes=5)
+        mgr.end(run.run_id, {"end": "2026-12-22T18:01:00Z", "producer": "jmeter"})
+        assert analyse.done.wait(5)
+        assert analyse.options[0].window == TimeWindow(NOW, NOW + timedelta(minutes=1))
+
+    def test_an_abandoned_run_fails_at_the_limit_and_frees_its_slot(self) -> None:
+        clock = Clock()
+        sampler = FakeSampler()
+        mgr = manager(sampler, Recorder(), clock, max_active=1)
+        run, _ = mgr.start(context())
+        wait_for(lambda: sampler.calls >= 1)
+        clock.now = NOW + timedelta(hours=25)
+        wait_for(lambda: mgr.get(run.run_id).state == "failed")
+        assert "was not ended within 1 day" in (mgr.get(run.run_id).error or "")
+        assert mgr.get(run.run_id).accumulator.evidence().samples == 0
+        assert mgr.end(run.run_id, None).state == "failed"
+        second, created = mgr.start(context(run_id="second", window={"start": clock.now.isoformat()}))
+        assert created and second.state == "running"
+
+    def test_samples_are_released_after_the_analysis(self) -> None:
+        clock, sampler = Clock(), FakeSampler()
+        mgr = manager(sampler, Recorder(), clock)
+        run, _ = mgr.start(context())
+        wait_for(lambda: sampler.calls >= 2)
+        clock.now = NOW + timedelta(minutes=1)
+        mgr.end(run.run_id, None)
+        wait_for(lambda: mgr.get(run.run_id).state == "done")
+        assert mgr.get(run.run_id).accumulator.evidence().samples == 0
+
+    @pytest.mark.parametrize(("active", "accepted"), [("lab", True), ("prod", False), (None, True)])
+    def test_the_run_context_cluster_must_be_the_one_sampled(
+        self, active: Optional[str], accepted: bool
+    ) -> None:
+        mgr = manager(FakeSampler(), Recorder(), Clock(), active_context=lambda: active)
+        doc = context(sut={"k8s": {"namespace": "shop", "context": "lab"}})
+        if accepted:
+            assert mgr.start(doc)[1]
+        else:
+            with pytest.raises(LoadTestError, match="sut.k8s.context") as info:
+                mgr.start(doc)
+            assert info.value.status_code == 422
 
     def test_run_longer_than_the_maximum_window_cannot_be_analysed(self) -> None:
         clock = Clock()
@@ -397,6 +451,14 @@ class TestMergeSamples:
         assert "60 sample(s) every 10s" in loadtest.detail
         assert "1 pod(s) seen only while sampling" in loadtest.detail
         assert "logs of 1 container(s)" in loadtest.detail
+
+    def test_readings_taken_after_the_window_are_left_out(self) -> None:
+        samples = SampledEvidence(
+            signals=[sig(SignalKind.OOM_KILLED, "api-late", ts=NOW + timedelta(minutes=3))],
+            logs={}, samples=5, interval_s=10, failures=[],
+        )
+        merged = merge_samples(collection(), samples, WINDOW, "shop")
+        assert all(s.target.name != "api-late" for s in merged.rca_signals)
 
     def test_no_samples_is_failed_coverage(self) -> None:
         samples = SampledEvidence(

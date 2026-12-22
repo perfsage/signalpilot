@@ -129,7 +129,7 @@ def test_end_accepts_an_explicit_rfc3339_end(
 def test_repeated_start_returns_the_same_run(client: TestClient) -> None:
     assert client.post("/api/loadtest/runs", json=run_context()).status_code == 201
     again = client.post("/api/loadtest/runs", json=run_context())
-    assert again.status_code == 200
+    assert again.status_code == 201
     assert again.json() == {"run_id": "run-42"}
 
 
@@ -163,6 +163,11 @@ def test_non_json_and_oversized_bodies_are_rejected(client: TestClient) -> None:
     assert huge.status_code == 413
     empty = client.post("/api/loadtest/runs", headers={"Content-Type": "application/json"})
     assert empty.status_code == 422
+    declared = client.post(
+        "/api/loadtest/runs", content="{}",
+        headers={"Content-Type": "application/json", "Content-Length": "10000000"},
+    )
+    assert declared.status_code == 413
 
 
 def test_unknown_run_is_404(client: TestClient) -> None:
@@ -207,6 +212,24 @@ class TestLocalOnly:
         assert "Origin" in response.json()["detail"]
         settings = plain.post("/api/settings", json={"llm_provider": "x"}, headers={"Origin": origin})
         assert settings.status_code == 403
+
+    @pytest.mark.parametrize("site", ["cross-site", "same-site"])
+    @pytest.mark.parametrize(
+        ("path", "mode"),
+        [("/api/loadtest/runs/x", "no-cors"), ("/analyze?namespace=shop", "no-cors"),
+         ("/analyze?namespace=shop", "navigate"), ("/analyze/stream?namespace=shop", "navigate")],
+    )
+    def test_requests_started_by_other_sites_are_refused(
+        self, plain: TestClient, site: str, path: str, mode: str
+    ) -> None:
+        response = plain.get(path, headers={"Sec-Fetch-Site": site, "Sec-Fetch-Mode": mode})
+        assert response.status_code == 403
+        assert "Sec-Fetch-Site" in response.json()["detail"]
+
+    def test_links_from_other_sites_may_open_the_dashboard(self, plain: TestClient) -> None:
+        headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}
+        assert plain.get("/", headers=headers).status_code == 200
+        assert plain.get("/analyze/result/nope", headers=headers).status_code == 404
 
     def test_same_origin_requests_are_served(self, plain: TestClient) -> None:
         response = plain.get("/api/loadtest/runs/x", headers={"Origin": LOCAL})

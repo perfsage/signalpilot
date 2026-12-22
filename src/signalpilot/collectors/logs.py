@@ -35,7 +35,9 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization:\s*\w+\s+)[^\s\r\n]+"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)(password|token|secret|api_key|apikey)([=:\s]+)[^\s&\r\n]{6,}"
+    # key=value, key: value and JSON / quoted forms ("password": "...")
+    r"(?i)([\"']?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)[\"']?)"
+    r"(\s*[=:]\s*[\"']?|\s+)[^\s\"'&,}\r\n]{6,}"
 )
 
 
@@ -44,9 +46,9 @@ def redact_secrets(log_text: str) -> str:
 
     Redacts:
     - ``Authorization: Bearer <TOKEN>`` style headers
-    - ``password=<VALUE>``, ``token=<VALUE>``, ``secret=<VALUE>``,
-      ``api_key=<VALUE>``, ``apikey=<VALUE>`` key-value pairs where the
-      value is at least 6 characters long
+    - ``password``, ``passwd``, ``pwd``, ``token``, ``secret``, ``api_key`` / ``api-key``,
+      ``access_key`` values of at least 6 characters, as ``key=value``, ``key: value`` or
+      quoted JSON (``"password": "value"``); longer keys ending in these words included
     """
     log_text = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", log_text)
     log_text = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", log_text)

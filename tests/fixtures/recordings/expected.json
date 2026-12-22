@@ -1,0 +1,209 @@
+{
+  "findings": {
+    "01-oom.json.gz": [
+      {
+        "confidence": 0.9,
+        "rule_id": "oom_killed",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-oom-75cb794fd5-njf9d"
+      },
+      {
+        "confidence": 0.85,
+        "rule_id": "crash_loop",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-oom-75cb794fd5-njf9d"
+      }
+    ],
+    "02-cpu-throttle.json.gz": [
+      {
+        "confidence": 0.7,
+        "rule_id": "cpu_throttled",
+        "severity": "high",
+        "target_kind": "Pod",
+        "target_name": "sp-test-cpu-784756cf58-hp8r5"
+      }
+    ],
+    "03-crashloop.json.gz": [
+      {
+        "confidence": 0.85,
+        "rule_id": "crash_loop",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-crash-55fdf75dd7-zt6zz"
+      },
+      {
+        "confidence": 0.7,
+        "rule_id": "cpu_throttled",
+        "severity": "high",
+        "target_kind": "Pod",
+        "target_name": "sp-test-crash-55fdf75dd7-zt6zz"
+      }
+    ],
+    "04-imagepull.json.gz": [
+      {
+        "confidence": 0.98,
+        "rule_id": "image_pull_error",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-imagepull-5548db4dc6-thqsn"
+      }
+    ],
+    "05-probe-fail.json.gz": [
+      {
+        "confidence": 0.8,
+        "rule_id": "probe_failure",
+        "severity": "high",
+        "target_kind": "Pod",
+        "target_name": "sp-test-probe-76b9dfc7c9-nftjh"
+      }
+    ],
+    "06-unschedulable.json.gz": [
+      {
+        "confidence": 0.9,
+        "rule_id": "pending_unschedulable",
+        "severity": "high",
+        "target_kind": "Pod",
+        "target_name": "sp-test-unschedulable-85ff5b4df4-s6pj4"
+      }
+    ],
+    "07-regression.json.gz": [
+      {
+        "confidence": 0.75,
+        "rule_id": "code_regression",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-regression"
+      }
+    ],
+    "08-slow-transaction.json.gz": [
+      {
+        "confidence": 0.8,
+        "rule_id": "latency_spike",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-slow"
+      },
+      {
+        "confidence": 0.75,
+        "rule_id": "code_regression",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-slow"
+      }
+    ],
+    "09-dns-failure.json.gz": [
+      {
+        "confidence": 0.75,
+        "rule_id": "code_regression",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-dns"
+      }
+    ],
+    "10-load-window.json.gz": [
+      {
+        "confidence": 0.6,
+        "rule_id": "uncompared_errors",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-regression"
+      }
+    ],
+    "11-memory-leak.json.gz": [
+      {
+        "confidence": 0.9500000000000001,
+        "rule_id": "oom_killed",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-memory-leak-5797848df5-lvg98"
+      },
+      {
+        "confidence": 0.85,
+        "rule_id": "crash_loop",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-memory-leak-5797848df5-lvg98"
+      }
+    ],
+    "12-cascading-failure.json.gz": [
+      {
+        "confidence": 0.75,
+        "rule_id": "code_regression",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-cascading"
+      }
+    ],
+    "13-configmap-missing.json.gz": [
+      {
+        "confidence": 0.95,
+        "rule_id": "configmap_error",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-configmap-missing-98fd6bdc-rf5lf"
+      }
+    ],
+    "14-init-container-fail.json.gz": [
+      {
+        "confidence": 0.9,
+        "rule_id": "init_container_fail",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-init-fail-85b9f6f67-x6kt2"
+      },
+      {
+        "confidence": 0.85,
+        "rule_id": "crash_loop",
+        "severity": "critical",
+        "target_kind": "Pod",
+        "target_name": "sp-test-init-fail-85b9f6f67-x6kt2"
+      },
+      {
+        "confidence": 0.7,
+        "rule_id": "cpu_throttled",
+        "severity": "high",
+        "target_kind": "Pod",
+        "target_name": "sp-test-init-fail-85b9f6f67-x6kt2"
+      }
+    ],
+    "15-latency-prometheus.json.gz": [
+      {
+        "confidence": 0.8,
+        "rule_id": "latency_spike",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-latency"
+      },
+      {
+        "confidence": 0.75,
+        "rule_id": "code_regression",
+        "severity": "high",
+        "target_kind": "Deployment",
+        "target_name": "sp-test-latency"
+      }
+    ],
+    "16-git-correlation-demo.json.gz": []
+  },
+  "namespace": "signalpilot-test",
+  "scenarios": {
+    "01-oom.yaml": "01-oom.json.gz",
+    "02-cpu-throttle.yaml": "02-cpu-throttle.json.gz",
+    "03-crashloop.yaml": "03-crashloop.json.gz",
+    "04-imagepull.yaml": "04-imagepull.json.gz",
+    "05-probe-fail.yaml": "05-probe-fail.json.gz",
+    "06-unschedulable.yaml": "06-unschedulable.json.gz",
+    "07-regression-v1.yaml": "07-regression.json.gz",
+    "07-regression-v2.yaml": "07-regression.json.gz",
+    "08-slow-transaction.yaml": "08-slow-transaction.json.gz",
+    "09-dns-failure.yaml": "09-dns-failure.json.gz",
+    "10-load-generator.yaml": "10-load-window.json.gz",
+    "11-memory-leak.yaml": "11-memory-leak.json.gz",
+    "12-cascading-failure.yaml": "12-cascading-failure.json.gz",
+    "13-configmap-missing.yaml": "13-configmap-missing.json.gz",
+    "14-init-container-fail.yaml": "14-init-container-fail.json.gz",
+    "15-latency-prometheus.yaml": "15-latency-prometheus.json.gz",
+    "16-git-correlation-demo.yaml": "16-git-correlation-demo.json.gz"
+  }
+}

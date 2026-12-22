@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     max_concurrent_analyses: int = 2
     collector_concurrency: int = 4
 
+    # Window analysis: current-state sources are used only for windows that ended this recently
+    snapshot_tolerance_s: int = 300
+
     # Network deep-dive
     deep_network_timeout_s: int = 30
     tcpdump_capture_s: int = 15

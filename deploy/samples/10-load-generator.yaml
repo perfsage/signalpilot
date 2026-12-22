@@ -12,16 +12,18 @@ spec:
       containers:
       - name: loadgen
         image: python:3.11-slim
-        command: ["python3", "-c", "
-import urllib.request, time
-for i in range(200):
-    try:
-        urllib.request.urlopen('http://sp-test-regression:8080/', timeout=5)
-    except Exception as e:
-        print(f'Request {i} failed: {e}')
-    time.sleep(0.1)
-print('Load generation complete')
-"]
+        command:
+        - python3
+        - -c
+        - |
+          import urllib.request, time
+          for i in range(200):
+              try:
+                  urllib.request.urlopen('http://sp-test-regression:8080/', timeout=5)
+              except Exception as e:
+                  print(f'Request {i} failed: {e}')
+              time.sleep(0.1)
+          print('Load generation complete')
         resources:
           requests:
             cpu: "10m"

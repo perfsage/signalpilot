@@ -47,6 +47,10 @@ def _run(tool: str, call: Callable[[], dict]) -> str:
         return render(tool, call())
     except (ToolInputError, RecordingError, OutputTooLargeError) as exc:
         raise ToolError(clean_text(str(exc))) from exc
+    except (ValueError, RuntimeError) as exc:
+        # The pipeline's own errors: no kubeconfig, unknown namespace, unusable window.
+        logger.warning("SignalPilot MCP tool %s: %s", tool, exc)
+        raise ToolError(clean_text(f"{tool}: {exc}")) from exc
     except Exception as exc:
         logger.exception("SignalPilot MCP tool %s failed", tool)
         raise ToolError(clean_text(f"{tool} failed: {type(exc).__name__}: {exc}")) from exc

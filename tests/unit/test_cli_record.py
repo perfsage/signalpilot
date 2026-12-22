@@ -72,6 +72,7 @@ class TestReplayCommand:
         result = runner.invoke(app, ["replay", str(path)])
         assert result.exit_code == 0, result.output
         assert "OOM" in result.output
+        assert "replayed, not saved" in result.output
 
     def test_replay_json_envelope_and_html(self, tmp_path: Path) -> None:
         path = tmp_path / "r.json.gz"

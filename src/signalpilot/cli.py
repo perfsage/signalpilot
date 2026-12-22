@@ -170,6 +170,7 @@ def _deliver(
     json_mode: bool,
     slack: bool,
     gate: bool,
+    saved: bool = True,
 ) -> None:
     settings = get_settings()
     if json_out:
@@ -177,7 +178,7 @@ def _deliver(
     if json_mode:
         _echo_envelope(analysis)
     elif not quiet:
-        _print_analysis(analysis)
+        _print_analysis(analysis, saved=saved)
     if slack and settings.slack_webhook_url:
         from signalpilot.integrations.slack import send_slack_alert
 
@@ -302,7 +303,9 @@ def replay(
             console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
     analysis = AnalysisPipeline().replay(recording, output, quiet=quiet or json_mode)
-    _deliver(analysis, json_out=json_out, quiet=quiet, json_mode=json_mode, slack=False, gate=False)
+    _deliver(
+        analysis, json_out=json_out, quiet=quiet, json_mode=json_mode, slack=False, gate=False, saved=False
+    )
 
 
 @app.command("mcp")
@@ -596,7 +599,7 @@ def _print_coverage(analysis: Analysis, out: Console) -> None:
             )
 
 
-def _print_analysis(analysis: Analysis) -> None:
+def _print_analysis(analysis: Analysis, saved: bool = True) -> None:
     """Pretty-print analysis to console."""
     if analysis.degraded:
         console.print(
@@ -649,7 +652,8 @@ def _print_analysis(analysis: Analysis) -> None:
     if analysis.narrative:
         console.print(Panel(escape(analysis.narrative[:500]), title="Summary"))
 
-    console.print(f"[dim]Analysis id: {analysis.id} (saved in .signalpilot/signalpilot.db)[/dim]")
+    where = "saved in .signalpilot/signalpilot.db" if saved else "replayed, not saved"
+    console.print(f"[dim]Analysis id: {analysis.id} ({where})[/dim]")
 
 
 @app.command("history")

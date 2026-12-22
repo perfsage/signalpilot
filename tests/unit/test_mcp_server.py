@@ -140,6 +140,20 @@ async def test_over_stdio_with_the_real_command(replay_dir: Path, tmp_path: Path
     assert compare.is_error and "was not made with the baseline" in compare.content[0].text
 
 
+async def test_pipeline_errors_are_reported_without_a_traceback(
+    replay_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Broken(ReplaySource):
+        def collect(self, *args: object) -> None:
+            raise ValueError("Namespace 'gone' does not exist in the cluster.")
+
+    async with Client(build_server(Investigator(Broken(replay_dir)))) as client:
+        result = await client.call_tool("issues", {"namespace": "gone"})
+    assert result.is_error
+    assert "issues: Namespace 'gone' does not exist in the cluster." in result.content[0].text
+    assert not any(r.exc_info for r in caplog.records)
+
+
 def test_cli_explains_a_bad_replay_directory(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 
